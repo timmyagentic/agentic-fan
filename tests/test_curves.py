@@ -9,7 +9,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from agenticfan import rules
+from agenticfan import curves, rules
 from agenticfan.errors import AgenticFanError
 from tests.test_rules import FakeControl, sample
 from tests.test_core import FakeClock
@@ -67,6 +67,11 @@ class CurveTests(unittest.TestCase):
         self.assertEqual(rules.validate(rules.DEFAULT), rules.DEFAULT)
         conf = configuration(); conf["enabled"] = False
         self.assertIsNone(rules.Evaluator(conf).evaluate(sample(100), 0)["desired_rpm"])
+
+    def test_delayed_ramp_uses_elapsed_time_capped_at_two_seconds(self):
+        slew = curves.Slew(2200, 0)
+        self.assertEqual(slew.step(1200, 1.2, 200), 1960)
+        self.assertEqual(slew.step(1200, 4.2, 200), 1560)
 
     def test_live_curve_ramps_from_observed_speed_without_restarting_control(self):
         class Retargetable(FakeControl):
@@ -171,10 +176,13 @@ class CurveTransportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             config = root / 'rules.json'
-            config.write_text(json.dumps(configuration()))
+            # Allow a full two-second tick without reaching the target in one step.
+            conf = configuration()
+            conf['curve']['ramp_rpm_per_second'] = 100
+            config.write_text(json.dumps(conf))
             environment = dict(os.environ, AGENTICFAN_DEMO_DIR=str(root / 'runtime'))
             result = subprocess.run([sys.executable, '-m', 'agenticfan', '--demo', 'rules', 'run',
-                                     '--config', str(config), '--count', '6'], capture_output=True,
+                                     '--config', str(config), '--count', '9'], capture_output=True,
                                     text=True, env=environment, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             messages = [json.loads(line) for line in result.stdout.splitlines()]
@@ -184,7 +192,8 @@ class CurveTransportTests(unittest.TestCase):
             self.assertEqual(goals[0], 1800)
             self.assertEqual(goals[-1], 1200)
             self.assertGreater(len(set(goals)), 2)
-            self.assertTrue(all(abs(a - b) < 220 for a, b in zip(goals, goals[1:])))
+            max_step = 2 * conf['curve']['ramp_rpm_per_second']
+            self.assertTrue(all(0 <= a - b <= max_step for a, b in zip(goals, goals[1:])), goals)
             self.assertTrue(all(s['rules']['status'] == 'active' for s in samples))
             self.assertTrue(samples[-1]['rules']['control_confirmed'])
             self.assertTrue(messages[-1]['data']['automatic_mode_verified'])
