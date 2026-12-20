@@ -188,7 +188,7 @@ struct HookSheet: View {
                         .font(.caption).foregroundStyle(.secondary)
                     ScrollView { Text(editor.example).font(.system(size: 11, design: .monospaced))
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(8) }.frame(height: 90)
-                    Link("查看协议与 Agent 用法", destination: URL(string: "https://github.com/timmyagentic/agentic-fan/blob/codex/apple-silicon-dmg/docs/temperature-rules.md#固定程序-hook")!)
+                    Link("查看协议与 Agent 用法", destination: URL(string: "https://github.com/timmyagentic/agentic-fan/blob/main/docs/temperature-rules.md#固定程序-hook")!)
                 }.padding(.top, 8)
             }.font(.caption)
             Divider()

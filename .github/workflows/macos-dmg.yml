@@ -3,7 +3,7 @@ name: macOS DMG
   workflow_dispatch: null
   push:
     branches:
-    - codex/apple-silicon-dmg
+    - main
     paths:
     - LICENSE
     - agenticfan/**
@@ -18,7 +18,7 @@ name: macOS DMG
     - .github/workflows/tests.yml
   pull_request:
     branches:
-    - codex/apple-silicon-dmg
+    - main
     types:
     - opened
     - synchronize
