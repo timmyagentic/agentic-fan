@@ -4,7 +4,7 @@
 
 - `agenticfan/` 是 Python JSON CLI 与温度、控扇核心，`native/` 是 SwiftUI/AppKit 界面，`tests/` 是 unittest，`packaging/macos/` 与 `scripts/` 负责构建、安装及检查。界面和 CLI 必须使用同一核心。
 - 本地任务先 fetch 最新远程默认分支，再使用独立 worktree 和 `codex/` 分支；主检出只读。受 Workspace 管理时，必须先激活 Task/Session，使用其 worktree 命令并持有 writer claim。已经隔离的云端 checkout 可以直接使用。
-- 当前默认分支是 `codex/apple-silicon-dmg`，不是 `main`。执行前从 GitHub 确认实际默认分支，不因分支名带 `codex/` 就直接写入。
+- 当前默认分支是 `main`。执行前从 GitHub 确认实际默认分支，禁止直接写入默认分支。
 - 不提交凭证、用户配置、设备身份、签名/公证密钥或本机运行日志。不得清理或覆盖其他任务及用户改动。
 
 ## 版本与更新记录
@@ -54,7 +54,7 @@
 
 ## Repository workflow and branch protection
 
-- Confirm the current GitHub default branch before starting; it is currently `codex/apple-silicon-dmg`. Fetch it, use a separate `codex/` branch in an isolated worktree, and keep the primary checkout read-only. Under Tingjun Workspace, activate the Task and Session, acknowledge the current Context revision and hold the worktree's unique writer claim.
+- Confirm the current GitHub default branch before starting; it is currently `main`. Fetch it, use a separate `codex/` branch in an isolated worktree, and keep the primary checkout read-only. Under Tingjun Workspace, activate the Task and Session, acknowledge the current Context revision and hold the worktree's unique writer claim.
 - All changes to the GitHub default branch must go through a PR. Direct pushes, force pushes and deletion of that branch are prohibited. Administrators and apps have no bypass. Never use `--admin`, disable protection or add a bypass actor to land a change.
 - Only squash merging is allowed. Inspect the final diff, current head, review threads and actual verification results before an authorized merge. Resolve all review conversations and address substantive findings; zero mandatory approvals supports the single-maintainer workflow. Merge with `gh pr merge <PR> --squash --match-head-commit <verified-full-head-SHA>` and verify the merged state afterward.
 - Keep `delete_branch_on_merge = true` and verify that GitHub automatically removes the merged PR's remote task branch when eligible. Do not use `--delete-branch`, which also removes the local branch. Under Tingjun Workspace, completion only releases the writer claim; local branches and worktrees remain for the existing archive workflow.

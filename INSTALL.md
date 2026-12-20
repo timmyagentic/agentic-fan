@@ -2,7 +2,7 @@
 
 用户可以直接说：
 
-> 请按 https://github.com/timmyagentic/agentic-fan/blob/codex/apple-silicon-dmg/INSTALL.md 安装最新正式版 AgenticFan App、CLI 和当前 Agent 的 skill，保留已有配置，最后只读检查真实温度和风扇接口，并报告版本、安装路径与未完成项。
+> 请按 https://github.com/timmyagentic/agentic-fan/blob/main/INSTALL.md 安装最新正式版 AgenticFan App、CLI 和当前 Agent 的 skill，保留已有配置，最后只读检查真实温度和风扇接口，并报告版本、安装路径与未完成项。
 
 这句话已授权正常的本地安装步骤。无需让用户重复确认下载、安装 App、添加 CLI 和 skill。根据当前会话选择 Codex 或 Claude Code；用户要求时也可以同时安装两种 skill。
 

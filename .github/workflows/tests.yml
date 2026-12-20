@@ -2,12 +2,12 @@ name: tests
 'on':
   push:
     branches:
-    - codex/apple-silicon-dmg
+    - main
     tags:
     - v*
   pull_request:
     branches:
-    - codex/apple-silicon-dmg
+    - main
     types:
     - opened
     - synchronize
