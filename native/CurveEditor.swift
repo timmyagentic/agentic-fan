@@ -1,27 +1,55 @@
 import SwiftUI
 import AppKit
 
+struct PolicyFeedback: View {
+    @ObservedObject var model: Monitor
+
+    var body: some View {
+        if let rules = model.snapshot?.rules, let rpm = rules.desiredRpm {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(rules.curveTargetRpm.map { "曲线目标 \($0) · 平滑目标" } ?? "目标") \(String(rpm)) RPM")
+                if rules.controlActive == true {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(rules.controlFeedback?.summary(at: context.date) ?? "等待转速反馈")
+                    }
+                }
+            }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 struct CurveSheet: View {
     @ObservedObject var model: Monitor
     @Environment(\.dismiss) private var dismiss
     @State private var draft = CurveDraft()
     @State private var selected: UUID?
+    @State private var savedDraft: CurveDraft?
     @State private var loadError: String?
     private var locked: Bool { model.rulesLoading || model.rulesSaving || model.busy || model.rulesStopping }
     private var fan: Fan? { model.fans.first { $0.id == draft.fan } }
     private var issue: String? {
         guard !draft.source.isEmpty else { return loadError }
+        if draft.mode == .curve && !model.components.contains(where: {
+            $0.group == draft.sensorGroup && $0.isCurveSource
+        }) { return "当前温度来源没有有效读数，请切换来源。" }
         do { _ = try draft.document(fans: model.fans); return nil }
         catch { return error.localizedDescription }
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("温控曲线").font(.title2.weight(.semibold))
-                    Text("设置温度与转速节点，让风扇平滑跟随。").font(.callout).foregroundStyle(.secondary)
+                    Text("当前 · " + model.rulesStatus).font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
+                if draft == savedDraft, let notice = model.rulesNotice, !model.rulesChangedExternally {
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text(notice).font(.caption).foregroundStyle(.secondary)
+                        PolicyFeedback(model: model)
+                    }
+                }
                 if model.demo { Text("演示数据").font(.caption).foregroundStyle(.orange) }
             }
             Picker("控制方式", selection: $draft.mode) {
@@ -36,17 +64,17 @@ struct CurveSheet: View {
                     }.frame(width: 210)
                     if model.fans.count > 1 {
                         Picker("风扇", selection: $draft.fan) {
-                            ForEach(model.fans) { Text($0.title + " \($0.id + 1)").tag($0.id) }
+                            ForEach(model.fans) { Text($0.title).tag($0.id) }
                         }
                     }
                     Spacer(minLength: 0)
                     Text("\(rpmText(fan?.minRpm))–\(rpmText(fan?.maxRpm)) RPM").font(.caption).foregroundStyle(.secondary)
-                }
+                }.disabled(locked)
                 CurvePlot(nodes: $draft.nodes, selected: $selected, minimum: fan?.minRpm ?? 1000, maximum: fan?.maxRpm ?? 4900)
                     .disabled(locked)
                 HStack {
                     Text("节点").font(.headline)
-                    Text("拖动图上的节点，或直接编辑数值").font(.caption).foregroundStyle(.secondary)
+                    Text("向左拖动节点，让风扇更早开始加速。也可以直接填写数值。").font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     Button { selected = draft.addNode() } label: { Label("添加节点", systemImage: "plus") }
                         .disabled(locked || draft.nodes.count >= 16)
@@ -80,10 +108,18 @@ struct CurveSheet: View {
                         .frame(width: 75).accessibilityLabel("每秒最大转速变化")
                     Text("RPM / 秒").font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Text("相邻节点线性插值").font(.caption).foregroundStyle(.secondary)
+                    Text("数值越小，转速变化越缓，到达目标也越慢。").font(.caption).foregroundStyle(.secondary)
                 }.disabled(locked)
-                Text("低于首节点或高于末节点时，使用对应端点转速。保存后才生效。")
-                    .font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("超出曲线范围时保持端点转速。应用后持续运行，关闭窗口不会停止，菜单栏可恢复系统自动。")
+                    if !model.helperReady {
+                        Text(model.needsServiceApproval ? "请在系统设置中允许后台服务，返回后再次保存并应用。" :
+                                "首次应用需授权后台服务调节风扇。只查看温度无需授权。")
+                    }
+                    if model.rulesEnabled && model.snapshot?.rules?.config?.mode != "curve" {
+                        Text("应用曲线会停用温度规则及其触发代码，原配置保留。")
+                    }
+                }.font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if draft.mode == .automatic {
                 VStack(spacing: 12) {
                     Image(systemName: "fanblades").font(.system(size: 40)).foregroundStyle(.secondary)
@@ -94,7 +130,7 @@ struct CurveSheet: View {
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(model.rulesSummary).font(.callout).fixedSize(horizontal: false, vertical: true)
-                    Text("保留原有阈值与触发代码配置。选择自定义曲线可改用连续调速。")
+                    Text("应用温度规则会停用曲线，并可能运行已配置的触发代码。")
                         .font(.callout).foregroundStyle(.secondary)
                     Button("编辑温度规则 JSON…") {
                         dismiss()
@@ -108,32 +144,40 @@ struct CurveSheet: View {
             }
             if let text = issue ?? model.rulesEditorError ?? loadError {
                 Text(text).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-            } else if let notice = model.rulesNotice {
-                Text(notice).font(.caption).foregroundStyle(.secondary)
+            } else if let error = model.error {
+                Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2)
             }
             HStack {
                 Button("重新读取") { model.reloadRules() }.disabled(locked)
                 if locked { ProgressView().controlSize(.small) }
                 Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.rulesSaving)
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.rulesSaving || model.busy)
                 Button(model.rulesSaving ? "正在应用…" : "保存并应用") {
                     NSApp.keyWindow?.makeFirstResponder(nil)
                     DispatchQueue.main.async {
                         do { model.rulesDraft = try draft.document(fans: model.fans); model.saveRules() }
                         catch { loadError = error.localizedDescription }
                     }
-                }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                }.buttonStyle(.borderedProminent)
                     .disabled(locked || draft.source.isEmpty || issue != nil || model.rulesChangedExternally || model.restoring || !model.online)
             }
         }.padding(22).frame(width: 660, height: 690)
-            .onAppear { loadDocument(model.rulesDraft); model.reloadRules() }
-            .onChange(of: model.rulesDraft) { _, document in
-                loadDocument(document)
+            .onAppear { model.reloadRules() }
+            .onChange(of: model.rulesLoading) { _, loading in
+                if !loading && model.rulesEditorError == nil {
+                    loadDocument(model.rulesDraft, startCurve: draft.source.isEmpty)
+                }
+            }
+            .onChange(of: model.rulesSaving) { _, saving in
+                if !saving && model.rulesNotice != nil {
+                    loadDocument(model.rulesDraft)
+                    savedDraft = draft
+                }
             }
     }
-    private func loadDocument(_ document: String) {
+    private func loadDocument(_ document: String, startCurve: Bool = false) {
         guard !document.isEmpty else { return }
-        do { draft = try CurveDraft(document: document, fans: model.fans); selected = nil; loadError = nil }
+        do { draft = try CurveDraft(document: document, fans: model.fans, startCurve: startCurve); selected = nil; loadError = nil }
         catch { loadError = error.localizedDescription }
     }
 }
@@ -144,6 +188,7 @@ private struct CurvePlot: View {
     let minimum: Double
     let maximum: Double
     @State private var dragDomain: ClosedRange<Double>?
+    @State private var dragOrigin: CurveNode?
     private var domain: ClosedRange<Double> {
         let valid = nodes.map(\.temperatureCelsius).filter(\.isFinite)
         return dragDomain ?? (min(30, (valid.min() ?? 60) - 10)...max(110, (valid.max() ?? 100) + 10))
@@ -189,22 +234,26 @@ private struct CurvePlot: View {
                         .accessibilityLabel("曲线节点 \(ruleNumber(node.temperatureCelsius)) 度，\(node.targetRpm) RPM")
                         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("curve-plot"))
                             .onChanged { value in
-                                if dragDomain == nil { dragDomain = range }
+                                if dragDomain == nil { dragDomain = range; dragOrigin = node }
+                                guard let origin = dragOrigin, origin.id == node.id else { return }
                                 selected = node.id
                                 guard let index = nodes.firstIndex(where: { $0.id == node.id }) else { return }
                                 let sorted = nodes.sorted { $0.temperatureCelsius < $1.temperatureCelsius }
                                 let order = sorted.firstIndex(where: { $0.id == node.id })!
                                 let lowTemperature = order > 0 ? sorted[order - 1].temperatureCelsius + 0.1 : -40
                                 let highTemperature = order + 1 < sorted.count ? sorted[order + 1].temperatureCelsius - 0.1 : 150
-                                let temperature = range.lowerBound + Double((value.location.x - area.minX) / area.width) * (range.upperBound - range.lowerBound)
+                                let temperature = origin.temperatureCelsius + Double(value.translation.width / area.width) * (range.upperBound - range.lowerBound)
                                 let lowRpm = max(minimum, order > 0 ? Double(sorted[order - 1].targetRpm) : minimum)
                                 let highRpm = min(maximum, order + 1 < sorted.count ? Double(sorted[order + 1].targetRpm) : maximum)
-                                let rpm = minimum + Double((area.maxY - value.location.y) / area.height) * span
-                                nodes[index].temperatureCelsius = (min(highTemperature, max(lowTemperature, temperature)) * 10).rounded() / 10
-                                nodes[index].targetRpm = Int(min(highRpm, max(lowRpm, (rpm / 10).rounded() * 10)))
-                            }.onEnded { _ in dragDomain = nil })
+                                let rpm = Double(origin.targetRpm) - Double(value.translation.height / area.height) * span
+                                // A click or horizontal drag must not snap an untouched RPM to the pointer.
+                                nodes[index].temperatureCelsius = abs(value.translation.width) < 2 ? origin.temperatureCelsius :
+                                    (min(highTemperature, max(lowTemperature, temperature)) * 10).rounded() / 10
+                                nodes[index].targetRpm = abs(value.translation.height) < 2 ? origin.targetRpm :
+                                    Int(min(highRpm, max(lowRpm, (rpm / 10).rounded() * 10)))
+                            }.onEnded { _ in dragDomain = nil; dragOrigin = nil })
                 }
             }.coordinateSpace(name: "curve-plot")
-        }.frame(height: 185).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        }.frame(height: 175).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
     }
 }
