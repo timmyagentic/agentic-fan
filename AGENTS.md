@@ -3,8 +3,7 @@
 ## 项目与写入边界
 
 - `agenticfan/` 是 Python JSON CLI 与温度、控扇核心，`native/` 是 SwiftUI/AppKit 界面，`tests/` 是 unittest，`packaging/macos/` 与 `scripts/` 负责构建、安装及检查。界面和 CLI 必须使用同一核心。
-- 本地任务先 fetch 最新远程默认分支，再使用独立 worktree 和 `codex/` 分支；主检出只读。受 Workspace 管理时，必须先激活 Task/Session，使用其 worktree 命令并持有 writer claim。已经隔离的云端 checkout 可以直接使用。
-- 当前默认分支是 `main`。执行前从 GitHub 确认实际默认分支，禁止直接写入默认分支。
+- 本地开发遵循[仓库工作流](#repository-workflow-and-branch-protection)，按 Workspace 规则区分 intake 与 Task。已经隔离的云端 checkout 可以直接使用。
 - 不提交凭证、用户配置、设备身份、签名/公证密钥或本机运行日志。不得清理或覆盖其他任务及用户改动。
 
 ## 版本与更新记录
@@ -29,14 +28,14 @@
 
 ## PR、Review 与合并
 
-- 一项任务一个清晰分支。完成仓库修改后提交、push 并创建 **Ready for review** PR；仅用户要求或存在具体阻塞时用 Draft。PR 使用模板，说明问题、最终行为、验证命令/结果、版本、风险及关联任务。提交说明简短明确。
+- 一项任务一个清晰分支。用户授权交付 PR 时，提交、推送并创建 **Ready for review** PR。仅在用户要求或有具体阻塞时使用 Draft。PR 使用模板，说明问题、最终行为、验证命令/结果、版本、风险及关联任务。提交说明简短明确。
 - 参考 QuotaMonitor，默认分支必须通过 PR，禁止直接 push、强推和删除；所有 review 讨论在合并前处理并解决。独立维护者场景不机械要求另一个人的 approval。
 - GitHub Ruleset 的声明保存在 `.github/rulesets/default-branch.json`，应用后必须从 GitHub 回读核验。文件存在不代表远程保护已经启用；不要增加管理员 bypass。
 - 每个 PR 最多在创建时主动请求一次 Codex review；仓库已自动 review 时不再手动触发。逐条判断正确性、范围和实际价值，不把所有建议自动纳入本次任务；修复后用本地验证和 CI 闭环，不循环请求 review。不能修复的实质问题必须解释或列为阻塞，不能为合并而隐藏。
 - 合并前重新读取 PR 的 head/base SHA、非 Draft 状态、mergeability、未解决讨论及当前提交检查；要求 `Core checks` 成功；涉及应用、测试、打包或 CI 构建输入时，另核验当前 head 的 `macOS DMG / build` 实际成功。本地通过、旧提交绿灯、Draft 跳过或汇总为绿都不能代替当前提交的实际测试。
 - 改动影响 app、安装、打包、依赖、版本或 DMG 工作流时，还必须确认当前 PR 的 `macOS DMG / build` 实际成功；文档 PR 不把路径过滤后不存在的 DMG job 设为必需检查。`macos-dmg.yml` 的路径范围必须随打包输入同步维护。
 - 基线前进时先更新本任务分支并重新取得受影响检查，不能只因为旧 base 上有绿灯就合并。按用户已有授权执行合并；只允许 squash 合并；使用 `gh pr merge --squash --match-head-commit <已核验的完整 SHA>`，不使用 `--admin` 绕过门禁。仓库设置与 Ruleset 均禁止 merge commit 和 rebase 合并。
-- 合并后核验 PR 的 merged 状态、merge commit 与默认分支包含关系；只释放本任务 writer claim，不自动删除 worktree 或分支。
+- 合并后核验 PR 的 merged 状态、merge commit 与默认分支包含关系。
 
 ## 发布与安装交付
 
@@ -54,10 +53,11 @@
 
 ## Repository workflow and branch protection
 
-- Confirm the current GitHub default branch before starting; it is currently `main`. Fetch it, use a separate `codex/` branch in an isolated worktree, and keep the primary checkout read-only. Under Tingjun Workspace, activate the Task and Session, acknowledge the current Context revision and hold the worktree's unique writer claim.
+- Before local changes, confirm the GitHub default branch (currently `main`) and fetch it. Keep the primary checkout read-only. Reuse the matching worktree or create an isolated one on a new `codex/` branch from that base.
+- In Tingjun Workspace, first read the control plane's `AGENTS.md` beside `sources/` and `worktrees/` for Task admission and permissions. Without a Task, use an intake worktree with one owner. Keep it under intake ownership if a Task is registered later. For Task worktrees, use an active Session, acknowledge the current Context revision and hold the unique writer claim.
 - All changes to the GitHub default branch must go through a PR. Direct pushes, force pushes and deletion of that branch are prohibited. Administrators and apps have no bypass. Never use `--admin`, disable protection or add a bypass actor to land a change.
 - Only squash merging is allowed. Inspect the final diff, current head, review threads and actual verification results before an authorized merge. Resolve all review conversations and address substantive findings; zero mandatory approvals supports the single-maintainer workflow. Merge with `gh pr merge <PR> --squash --match-head-commit <verified-full-head-SHA>` and verify the merged state afterward.
-- Keep `delete_branch_on_merge = true` and verify that GitHub automatically removes the merged PR's remote task branch when eligible. Do not use `--delete-branch`, which also removes the local branch. Under Tingjun Workspace, completion only releases the writer claim; local branches and worktrees remain for the existing archive workflow.
+- Keep `delete_branch_on_merge = true` and verify that GitHub automatically removes the merged PR's remote task branch when eligible. Do not use `--delete-branch`, which also removes the local branch. In Tingjun Workspace, release only the intake ownership or Task writer claim at completion. Retain the local branch and worktree for separate archiving.
 - The default-branch ruleset declaration is [`.github/rulesets/default-branch.json`](.github/rulesets/default-branch.json); repository merge and deletion settings are declared in [`.github/repository-settings.json`](.github/repository-settings.json). These files do not apply themselves. After an authorized configuration update, read back the GitHub repository settings, effective rules and any classic branch protection. Protect the actual default branch rather than assuming it is named `main`.
 - Keep CI aligned with the minimal checks documented below. Workflow or required-check changes need explicit task authorization; preserve app bindings and strictness unless that change is authorized. Existing stronger protections and immutable release tags remain in force. An empty or legitimately path-filtered checks list does not prove application tests passed; report the checks actually run and mark unavailable verification `UNVERIFIED`. Follow this repository's existing verification requirements and use proportionate document/configuration checks for documentation changes.
 
