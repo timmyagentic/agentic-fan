@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Contributor guide.** Clarify when to open a pull request and how to continue local work in the same worktree.
+
 - Use `main` as the default branch for CI, installation instructions and in-app documentation links.
 
 - Move official website maintenance and deployment to the shared websites repository.
