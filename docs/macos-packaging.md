@@ -74,3 +74,10 @@ python3 -m venv .venv
 通过受保护 PR 与当前提交的测试、DMG 构建/隔离安装门禁后，在核验过的合并提交构建正式签名公证包。为相同提交创建 `v<version>` tag，再以非 prerelease 的 Latest Release 发布 DMG、校验文件、`.build.json`、安装脚本与指南。不要重写历史 tag 或 Release。
 
 发布后独立下载所有资产，核对 SHA-256、版本、签名、装订票据与 Gatekeeper；执行 `python3 packaging/macos/test_install.py --release` 验证匿名下载、临时用户目录安装、CLI/双 Agent skill、重复安装与模拟自动恢复。真实风扇写入和实际登录启动仍需独立授权与验收。
+
+
+## 独立签名服务
+
+在 main 手动运行 Sign AgenticFan 做不发布的实签验收。版本标签触发同样的校验并保存 DMG、校验和与安装说明。原 macOS DMG 工作流继续验证开发构建。
+
+先将单文件 worker 需要的原生库交给签名中心，再把返回的库封入 worker。worker 本身完成签名后才计算摘要和编译服务入口。中心验证已签名的 worker 并保持字节不变，最后签名和公证整个 App、磁盘镜像。回传后校验服务入口、原始 worker 和挂载镜像，并在隔离目录中测试安装。该流程不访问用户的风扇。
