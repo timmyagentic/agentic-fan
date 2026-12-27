@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Contributor guide.** Explain how agents in Tingjun Workspace keep confirmed product decisions up to date in local notes.
+
 - **Contributor guide.** Clarify when to open a pull request and how to continue local work in the same worktree.
 
 - Use `main` as the default branch for CI, installation instructions and in-app documentation links.
