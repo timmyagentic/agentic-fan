@@ -148,3 +148,34 @@ def integrate(executable: Path, user_root: Path, target="codex") -> dict:
             "profiles_updated": profiles, "new_shell_required_for_path": True,
             "hardware_settings_changed": False,
             "next_commands": [[str(binary), "schema"], [str(binary), "doctor"]]}
+
+
+def connection(executable: Path, user_root: Path, target="codex"):
+    """Check file integration only. A running Agent may still need to reload."""
+    executable = executable.resolve()
+    root = user_root.expanduser().resolve()
+    binary = root / ".local/bin/agenticfan"
+    digest = hashlib.sha256(SKILL.read_bytes()).hexdigest()
+    states = []
+    for directory in skill_directories(root, target):
+        marker, installed = directory / "installation.json", directory / "SKILL.md"
+        state = "missing"
+        if any(p.is_symlink() for p in (directory.parent.parent, directory.parent, directory, marker, installed)):
+            state = "conflict"
+        elif directory.exists():
+            try:
+                record = json.loads(marker.read_text())
+                actual = hashlib.sha256(installed.read_bytes()).hexdigest()
+                if not isinstance(record, dict) or record.get("managed_by") != "agenticfan" or record.get("skill_sha256") != actual:
+                    state = "conflict"
+                elif actual != digest or record.get("version") != __version__ or record.get("executable") != str(executable):
+                    state = "outdated"
+                else:
+                    state = "installed"
+            except (OSError, ValueError):
+                state = "conflict" if installed.exists() or marker.exists() else "missing"
+        states.append({"path": str(installed), "state": state})
+    linked = binary.is_symlink() and binary.resolve() == executable and executable.is_file()
+    return {"target": target, "version": __version__, "cli": str(binary), "cli_linked": linked,
+            "skills": states, "connected": linked and all(s["state"] == "installed" for s in states),
+            "client_loaded": None}

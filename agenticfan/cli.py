@@ -40,9 +40,18 @@ def parser():
     helper.add_argument("helper_action", choices=("install", "status", "uninstall", "reconcile", "prepare-update", "resume-update"))
     agent = commands.add_parser("agent", help="install the user-local CLI and Agent skill")
     integration = agent.add_subparsers(dest="agent_action", required=True)
-    install = integration.add_parser("install", help="configure this bundled app for Codex or Claude Code")
-    install.add_argument("--target", choices=("codex", "claude", "both"), default="codex")
-    install.add_argument("--user-root", type=Path, default=Path.home(), help="user directory (defaults to the current home)")
+    for action in ("status", "install"):
+        install = integration.add_parser(action, help="check or configure Codex and Claude Code files")
+        install.add_argument("--target", choices=("codex", "claude", "both"), default="codex")
+        install.add_argument("--user-root", type=Path, default=Path.home(), help="user directory (defaults to the current home)")
+    analysis = integration.add_parser("analyze", help="observe a bounded load, without changing fan settings")
+    report = integration.add_parser("report", help="read the last explicitly shared load analysis")
+    for cmd in (analysis, report):
+        cmd.add_argument("--config", type=Path, help="rules location for the optional local report")
+    analysis.add_argument("--share", action="store_true", help="replace the last local analysis for the app")
+    analysis.add_argument("--seconds", type=int, default=60, help="1–300 seconds")
+    from .rules import GROUPS as rule_groups
+    analysis.add_argument("--sensor-group", choices=sorted(rule_groups), default="cpu")
     sensors = commands.add_parser("sensors", help="read raw temperature sensors")
     sensors.add_argument("--source", choices=("all", "smc", "iohid"), default="all")
     from .sensor_labels import GROUPS
@@ -63,14 +72,24 @@ def parser():
     set_fan.add_argument("--duration", type=float, required=True, help="session duration in seconds (1..3600)")
     rules = commands.add_parser("rules", help="inspect, validate, edit and run local temperature rules")
     rule_actions = rules.add_subparsers(dest="rules_action", required=True)
-    for name in ("show", "validate", "apply", "enable", "disable", "status", "run"):
+    for name in ("show", "validate", "apply", "enable", "disable", "status", "run", "preview", "propose", "proposal", "history", "undo"):
         command = rule_actions.add_parser(name)
         command.add_argument("--config", type=Path, help="rules destination (default: AGENTICFAN_RULES_PATH or ~/Library/Application Support/AgenticFan/rules.json)")
-        if name in ("apply", "enable", "disable"):
+        if name in ("apply", "enable", "disable", "undo"):
             command.add_argument("--wait", type=float, default=0, help="wait up to 10 seconds for the runner to load this exact generation")
-            command.add_argument("--if-revision", help="reject instead of overwriting an externally edited revision")
-        if name in ("validate", "apply"):
-            source = command.add_mutually_exclusive_group(required=name == "apply")
+            command.add_argument("--if-revision", required=name == "undo", help="reject instead of overwriting an externally edited revision")
+        if name == "apply":
+            command.add_argument("--checked", action="store_true", help="require a compatible curve, live runner and service")
+        if name == "undo":
+            command.add_argument("--entry", required=True, help="latest history entry ID")
+            command.add_argument("--confirm-active", action="store_true", help="allow reactivation of the previous control policy")
+            command.add_argument("--confirm-hook", action="store_true", help="also allow reactivating an existing threshold script")
+        if name == "propose":
+            command.add_argument("--if-revision", required=True)
+        if name in ("preview", "propose"):
+            command.add_argument("--recording", type=Path, help="optional JSON response from agent analyze")
+        if name in ("validate", "apply", "preview", "propose"):
+            source = command.add_mutually_exclusive_group(required=name != "validate")
             source.add_argument("--file", type=Path, help="input JSON file; --config remains the destination")
             source.add_argument("--stdin", action="store_true", help="read input JSON from stdin")
         if name == "run":
@@ -87,7 +106,7 @@ def parser():
             source.add_argument("--stdin", action="store_true", help="read UTF-8 script content, not JSON, from stdin")
             source.add_argument("--file", type=Path, help="read script content from this input file")
         if name == "apply":
-            command.add_argument("--if-revision", help="script byte revision from hook show; required for content writes or enabling")
+            command.add_argument("--if-revision", required=name == "undo", help="script byte revision from hook show; required for content writes or enabling")
             command.add_argument("--if-rules-revision", required=True, help="rules revision from hook show")
             enabled = command.add_mutually_exclusive_group()
             enabled.add_argument("--enable", dest="hook_enabled", action="store_const", const=True, default=None)
@@ -163,6 +182,13 @@ def control_process(config):
     return 130 if interrupted and result == 0 else result
 
 
+def monitoring_device(demo):
+    if demo:
+        from .demo import demo_hardware
+        return demo_hardware()
+    return native_hardware()
+
+
 def main(argv=None):
     hw = None
     args = None
@@ -210,6 +236,27 @@ def main(argv=None):
                 emit(success(manage(args.helper_action)))
             return 0
         if args.command == "agent":
+            if args.agent_action in ("analyze", "report"):
+                from . import assist, rules
+                path = args.config.expanduser().absolute() if args.config else rules.default_path(args.demo, create_runtime=False)
+                if args.agent_action == "report":
+                    emit(success(assist.shared_report(path, args.demo), args.demo))
+                    return 0
+                if not 1 <= args.seconds <= 300:
+                    raise invalid("Choose 1–300 seconds.")
+                hw = monitoring_device(args.demo)
+                result = success(assist.observe(lambda: snapshot(hw), args.seconds, args.sensor_group), args.demo)
+                result["data"]["finished_at"] = result["timestamp"]
+                if args.share:
+                    rules.atomic_json(assist.report_path(path), result)
+                emit(result)
+                return 0
+            if args.agent_action == "status":
+                from .agent import connection
+                if args.demo:
+                    raise invalid("File integration status requires a non-demo CLI.")
+                emit(success(connection(Path(sys.executable), args.user_root, args.target)))
+                return 0
             if args.demo:
                 raise invalid("Agent installation cannot be combined with --demo.")
             if os.geteuid() == 0:
@@ -223,7 +270,7 @@ def main(argv=None):
             from . import rules
             path = (args.config.expanduser().absolute() if args.config else rules.default_path(args.demo))
             action = args.rules_action
-            if action in ("apply", "enable", "disable") and (not math.isfinite(args.wait) or not 0 <= args.wait <= 10):
+            if action in ("apply", "enable", "disable", "undo") and (not math.isfinite(args.wait) or not 0 <= args.wait <= 10):
                 raise invalid("--wait must be finite and between 0 and 10 seconds.")
             if action == "show":
                 document = rules.load(path)
@@ -233,7 +280,26 @@ def main(argv=None):
             if action == "status":
                 emit(success(rules.status(path), args.demo))
                 return 0
-            if action in ("validate", "apply"):
+            from . import assist, history
+            if action == "history":
+                emit(success(history.list_changes(path), args.demo))
+                return 0
+            if action == "undo":
+                document, previous = history.previous(path, args.entry, args.if_revision,
+                                                       args.confirm_active, args.confirm_hook)
+                if previous["enabled"]:
+                    hw = monitoring_device(args.demo)
+                    assist.require_ready(document, previous, snapshot(hw), args.demo)
+                saved = rules.save(path, previous, document.revision, expected_generation=document.generation)
+                emit(success(rules.saved_result(saved, args.wait), args.demo))
+                return 0
+            if action == "proposal":
+                document = rules.load(path)
+                config, recording = assist.proposal(document, args.demo)
+                hw = monitoring_device(args.demo)
+                emit(success(assist.preview(document, config, snapshot(hw), recording), args.demo))
+                return 0
+            if action in ("validate", "apply", "preview", "propose"):
                 if args.stdin:
                     raw = sys.stdin.buffer.read(rules.MAX_BYTES + 1)
                     config = rules.decode(raw)
@@ -244,9 +310,25 @@ def main(argv=None):
                     config = rules.load(path).config
                 if action == "validate":
                     emit(success({"valid": True, "config": config, "path": str(path)}, args.demo))
-                else:
+                elif action == "apply" and not args.checked:
                     document = rules.save(path, config, args.if_revision)
                     emit(success(rules.saved_result(document, args.wait), args.demo))
+                else:
+                    document = rules.load(path)
+                    if action != "preview" and args.if_revision != document.revision:
+                        raise AgenticFanError("CONFIG_CONFLICT", "Supply the current --if-revision from rules show.", 6)
+                    recording = assist.load_recording(getattr(args, "recording", None), args.demo, path)
+                    hw = monitoring_device(args.demo)
+                    frame = snapshot(hw)
+                    result = assist.preview(document, config, frame, recording)
+                    if action == "apply":
+                        assist.require_ready(document, config, frame, args.demo)
+                        saved = rules.save(path, config, document.revision, expected_generation=document.generation)
+                        result = rules.saved_result(saved, args.wait)
+                    elif action == "propose":
+                        assist.stage(document, config, recording, args.demo)
+                        result["staged"] = True
+                    emit(success(result, args.demo))
                 return 0
             if action in ("enable", "disable"):
                 document = rules.load(path)

@@ -232,3 +232,28 @@ MANIFEST['hook_files'] = {
         'Changing an enabled script affects the next event processed by its runner; apply and validate never invoke it as a test. No shell command-string or privileged Helper execution is introduced.',
     ],
 }
+
+MANIFEST["commands"].extend([
+    {"command": "agent status", "effect": "read", "stream": False, "hardware_required": False,
+     "description": "Verify the user CLI and managed Skill files (--target codex|claude|both). Does not assert client discovery."},
+    {"command": "agent analyze", "effect": "read", "stream": False,
+     "description": "Observe temperature and each fan for 1–300 seconds. Only --share writes a private local report, replacing the last one. No control.",
+     "options": {"--sensor-group": {"type": "string", "default": "cpu"},
+                 "--seconds": {"type": "integer", "minimum": 1, "maximum": 300, "default": 60},
+                 "--share": {"type": "boolean", "default": False, "effect": "local_report_write"}}},
+    {"command": "agent report", "effect": "read", "stream": False, "hardware_required": False,
+     "description": "Read the last explicitly shared observation, not live state."},
+    {"command": "rules preview", "effect": "read", "stream": False,
+     "description": "Full enabled curve via --stdin or --file. Check all RPM limits and a live sensor; optional --recording latest or an agent analyze JSON file. No settings change."},
+    {"command": "rules propose", "effect": "user_configuration_write", "stream": False,
+     "description": "As preview, plus required --if-revision. Replace only the local inert draft for review in the app."},
+    {"command": "rules proposal", "effect": "read", "stream": False,
+     "description": "Read a pending draft and recheck device and current policy. Not approval."},
+    {"command": "rules history", "effect": "read", "stream": False, "hardware_required": False,
+     "description": "Last 10 policy saves, newest first. Only undo the latest matching entry. Script edits are separate."},
+    {"command": "rules undo", "effect": "user_configuration_write", "stream": False,
+     "description": "Require --entry ID and --if-revision REV from history. Reactivation needs explicit --confirm-active and separate --confirm-hook for an active threshold script. Use --wait 8 and check live feedback."},
+])
+for command in MANIFEST["commands"]:
+    if command["command"] == "rules apply":
+        command["description"] += " Agent curve changes must use --checked and --if-revision after approval. Requires matching runner, ready service and compatible live readings."

@@ -16,6 +16,8 @@ final class Monitor: ObservableObject {
     @Published var activeFanID: Int?
     @Published var selectedFan: Fan?
     @Published var showSettings = false
+    @Published var showAgent = false
+    @Published var agentInstalling = false
     @Published var mainWindowRequest: UInt = 0
     @Published var showDetails = false
     @Published var showRules = false
@@ -93,8 +95,11 @@ final class Monitor: ObservableObject {
         return draft != live
     }
     var hasRunner: Bool { watch != nil }
-    private func ruleArguments(_ action: String, _ rest: [String] = []) -> [String] {
+    func ruleArguments(_ action: String, _ rest: [String] = []) -> [String] {
         prefix + ["rules", action] + (rulesConfigPath.map { ["--config", $0] } ?? []) + rest
+    }
+    func analysisArguments(_ action: String) -> [String] {
+        prefix + ["agent", action] + (rulesConfigPath.map { ["--config", $0] } ?? [])
     }
     func hookArguments(_ action: String, _ rest: [String] = []) -> [String] {
         prefix + ["hook", action] + (rulesConfigPath.map { ["--config", $0] } ?? []) + rest
@@ -273,7 +278,7 @@ final class Monitor: ObservableObject {
         do { rulesDraft = try ruleDocument(rulesDraft, enabled: enabled); rulesEditorError = nil; rulesNotice = nil }
         catch { rulesEditorError = error.localizedDescription }
     }
-    func saveRules() {
+    func saveRules(checked: Bool = false) {
         guard !busy, !restoring, !rulesSaving, !rulesLoading, !rulesStopping, !rulesChangedExternally, online else { return }
         guard !receipt.recoveryRequired, control == nil else {
             rulesEditorError = "请先结束定时调速并确认恢复系统自动。"; return
@@ -283,9 +288,13 @@ final class Monitor: ObservableObject {
         }
         error = nil; rulesEditorError = nil; rulesNotice = nil
         let document = rulesDraft
+        let revision = rulesDraftRevision
+        let apply = { [weak self] in
+            self?.applyRules(document, revision: revision, checked: checked)
+        }
         if enabled && !helperReady && !demo {
-            installHelper { [weak self] in self?.applyRules(document) }
-        } else { applyRules(document) }
+            installHelper { apply() }
+        } else { apply() }
     }
     // Never write a stale editor draft or force another controller's fans to auto.
     func stopPolicy() {
@@ -294,9 +303,20 @@ final class Monitor: ObservableObject {
         error = nil; rulesNotice = nil
         submitRules(Command(ruleArguments("disable", args)), automatic: true, quickStop: true)
     }
-    private func applyRules(_ document: String) {
-        let revisionArguments = rulesDraftRevision.map { ["--if-revision", $0] } ?? []
-        let task = Command(ruleArguments("apply", ["--stdin", "--wait", "8"] + revisionArguments), input: document)
+    func undo(_ history: PolicyHistory, entry: PolicyHistory.Entry) {
+        guard !busy, !restoring, !rulesSaving, !rulesLoading, !rulesStopping, !hookSaving,
+              !receipt.recoveryRequired, history.canUndo, history.entries.first?.id == entry.id else { return }
+        rulesNotice = nil; rulesEditorError = nil; error = nil
+        var args = ["--entry", entry.id, "--if-revision", history.revision, "--wait", "8"]
+        if entry.activeConfirmation { args.append("--confirm-active") }
+        if entry.hookConfirmation { args.append("--confirm-hook") }
+        submitRules(Command(ruleArguments("undo", args)), automatic: !entry.activeConfirmation)
+    }
+    private func applyRules(_ document: String, revision: String?, checked: Bool) {
+        var args = ["--stdin", "--wait", "8"]
+        if let revision { args += ["--if-revision", revision] }
+        if checked { args.append("--checked") }
+        let task = Command(ruleArguments("apply", args), input: document)
         submitRules(task, automatic: ruleDocumentEnabled(document) == false)
     }
     private func submitRules(_ task: Command, automatic: Bool, quickStop: Bool = false) {
@@ -308,8 +328,11 @@ final class Monitor: ObservableObject {
             try task.run(event: { [weak self] message in
                 guard let self else { return }
                 if let failure = message["error"] as? [String: Any] {
-                    let reason = failure["code"] as? String == "CONFIG_CONFLICT"
-                        ? "配置已更改，请核对当前状态后重试。" : failure["message"] as? String ?? "规则未能保存。"
+                    let messages = ["CONFIG_CONFLICT": "配置已更改，请核对当前状态后重试。",
+                                    "RUNNER_NOT_READY": "监测尚未载入当前配置，请检查连接后重试。",
+                                    "SERVICE_NOT_READY": "控扇服务尚未就绪，请在设置中检查授权。",
+                                    "CONTROL_BUSY": "当前有其他控制操作，请先检查风扇状态。"]
+                    let reason = messages[failure["code"] as? String ?? ""] ?? failure["message"] as? String ?? "规则未能保存。"
                     if quickStop { error = reason } else { rulesEditorError = reason }
                     return
                 }
@@ -764,6 +787,7 @@ struct SurfaceSheets: ViewModifier {
     func body(content: Content) -> some View {
         content.sheet(item: $model.selectedFan) { SpeedSheet(model: model, fan: $0) }
             .sheet(isPresented: $model.showDetails) { DetailsView(model: model) }
+            .sheet(isPresented: $model.showAgent) { AgentCenter(model: model) }
             .sheet(isPresented: $model.showSettings) { ServiceSettings(model: model) }
             .sheet(isPresented: $model.showRules) { RulesSheet(model: model) }
             .sheet(isPresented: $model.showCurve) { CurveSheet(model: model) }
@@ -803,6 +827,7 @@ struct MainView: View {
         }.frame(width: 780, height: 440).background(Color(nsColor: .windowBackgroundColor))
             .toolbar {
                 ToolbarItem(placement: .principal) { HStack { Text("AgenticFan").fontWeight(.semibold); Text(model.machine).foregroundStyle(.secondary) }.font(.system(size: 12)) }
+                ToolbarItem { Button("Agent 与温控", systemImage: "waveform.path.ecg") { model.showAgent = true } }
                 ToolbarItem { Button("设置", systemImage: "gearshape") { model.showSettings = true } }
             }.modifier(SurfaceSheets(model: model))
     }
@@ -815,6 +840,7 @@ struct MenuPanel: View {
             HStack {
                 VStack(alignment: .leading, spacing: 3) { Text("AgenticFan").font(.headline); Text(model.machine).font(.caption).foregroundStyle(.secondary) }
                 Spacer()
+                Button("Agent 与温控") { showMain(); model.showAgent = true }.controlSize(.small)
                 Button("设置", systemImage: "gearshape") { showMain(); model.showSettings = true }.labelStyle(.iconOnly).buttonStyle(.plain)
             }
             Divider()
@@ -945,7 +971,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let model = Monitor.shared
-        if model.restoring || model.rulesStopping || model.rulesSaving || model.hookSaving { return .terminateCancel }
+        if model.restoring || model.rulesStopping || model.rulesSaving || model.hookSaving || model.agentInstalling { return .terminateCancel }
         if model.busy && model.activeFanID == nil {
             let pending = NSAlert()
             pending.messageText = "后台服务操作尚未结束"

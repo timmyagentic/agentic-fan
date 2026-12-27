@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Connect Codex or Claude Code from the app, analyze a bounded workload, compare a local draft against observed RPM, and undo the last matching policy change. Checked curve application verifies the device, runner and service.
+
 - Show the menu bar, available readings, fan limits and login setting on first launch. Open a curve draft directly, separate timed controls, and return to system automatic from the menu while retaining saved nodes. Show live feedback after applying and preserve RPM on horizontal drags.
 
 - **Contributor guide.** Explain how agents in Tingjun Workspace keep confirmed product decisions up to date in local notes.
