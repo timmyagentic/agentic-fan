@@ -38,9 +38,14 @@ private struct SystemLoginItem: LoginItemService {
 
 protocol LoginItemPreferences: AnyObject {
     var defaultApplied: Bool { get set }
+    var welcomeShown: Bool { get set }
 }
 
 private final class SystemLoginItemPreferences: LoginItemPreferences {
+    var welcomeShown: Bool {
+        get { UserDefaults.standard.bool(forKey: "welcomeShown") }
+        set { UserDefaults.standard.set(newValue, forKey: "welcomeShown") }
+    }
     var defaultApplied: Bool {
         get { UserDefaults.standard.bool(forKey: "loginItemDefaultApplied") }
         set { UserDefaults.standard.set(newValue, forKey: "loginItemDefaultApplied") }
@@ -72,16 +77,24 @@ final class LoginItemSettings: ObservableObject {
         }
     }
 
-    func configureDefault() {
-        guard !demo else { return }
+    // Existing installs already recorded their login preference. Failed registration
+    // retries independently of the one-time introduction.
+    func configureDefault() -> Bool {
+        guard !demo else { return false }
         refresh()
-        guard !preferences.defaultApplied, !defaultAttempted else { return }
+        guard !preferences.defaultApplied, !defaultAttempted else { return false }
         defaultAttempted = true
         // Failed registrations retry on the next launch, not on every refresh.
         // Successful defaults and deliberate opt-outs remain persistent.
         // A main app without an existing BTM record can also report notFound.
-        if state == .notRegistered || state == .notFound { setEnabled(true) }
-        else { preferences.defaultApplied = true }
+        guard state == .notRegistered || state == .notFound else {
+            preferences.defaultApplied = true
+            return false
+        }
+        let showWelcome = !preferences.welcomeShown
+        preferences.welcomeShown = true
+        setEnabled(true)
+        return showWelcome
     }
 
     func refresh() {

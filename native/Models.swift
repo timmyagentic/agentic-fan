@@ -38,6 +38,10 @@ struct Component: Decodable, Identifiable {
     let sensorCount: Int
     let validCount: Int
     var id: String { group }
+    var isCurveSource: Bool {
+        validCount > 0 && value?.isFinite == true &&
+            ["cpu", "gpu", "memory", "storage", "wireless", "power", "battery", "neural", "system"].contains(group)
+    }
     var title: String {
         ["cpu": "CPU 最高测点", "gpu": "GPU 最高测点", "memory": "内存附近", "storage": "SSD / 闪存",
          "wireless": "无线网络", "power": "电源管理"][group] ?? name
@@ -111,7 +115,7 @@ enum CurveMode: String, CaseIterable {
         switch self { case .automatic: return "系统自动"; case .curve: return "自定义曲线"; case .rules: return "温度规则" }
     }
 }
-struct CurveDraft {
+struct CurveDraft: Equatable {
     var source = ""
     var mode: CurveMode = .automatic
     var fan = 0
@@ -119,14 +123,17 @@ struct CurveDraft {
     var nodes: [CurveNode] = []
     var ramp = 200.0
     init() {}
-    init(document: String, fans: [Fan]) throws {
+    init(document: String, fans: [Fan], startCurve: Bool = false) throws {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         let config = try decoder.decode(RulesConfiguration.self, from: Data(document.utf8))
         source = document; fan = config.fan
         mode = config.enabled ? (config.mode == "curve" ? .curve : .rules) : .automatic
+        if startCurve && !config.enabled { mode = .curve }
         if let curve = config.curve {
             nodes = curve.nodes; sensorGroup = curve.sensorGroup; ramp = curve.rampRpmPerSecond ?? 200
         } else {
+            if startCurve && !config.enabled && !fans.contains(where: { $0.id == fan && $0.canControl }),
+               let available = fans.first(where: { $0.canControl }) { fan = available.id }
             let selected = fans.first { $0.id == fan }
             let low = Int(ceil(selected?.minRpm ?? 1000)), high = Int(floor(selected?.maxRpm ?? 4900))
             let span = max(0, high - low)
@@ -202,6 +209,14 @@ struct RulesRuntime: Decodable {
     let controlActive: Bool?
     let controlFeedback: ControlFeedback?
     let hook: RuleHookRuntime?
+    var disableArguments: [String]? {
+        guard enabled, let revision = loadedRevision, !revision.isEmpty else { return nil }
+        return ["--if-revision", revision, "--wait", "8"]
+    }
+    func isAutomatic(fans: [Fan]) -> Bool {
+        !enabled && status == "disabled" && automaticModeVerified == true && controlActive == false &&
+            fans.contains { $0.id == config?.fan && $0.mode == "auto" }
+    }
     var statusText: String {
         if status == "disabled" { return "系统自动" }
         if config?.mode == "curve", status == "active" { return "曲线平滑调速中" }

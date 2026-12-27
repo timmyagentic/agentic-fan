@@ -2,7 +2,9 @@
 
 [项目官网](https://agenticfan.timmyagentic.si) · [网站源码与部署](website/README.md)
 
-提供温度监测、有限时长调速与可由 Agent 编辑的温度规则。面向 Apple Silicon，交付格式为 **DMG 内的 `AgenticFan.app`**，内含窗口、CLI 和所需运行时。用户不需要安装 Python，也不需要模型、API Key 或网络服务。
+用温控曲线设定几度时风扇转多快，再限制每秒转速变化。菜单栏显示温度和转速，也可限时调速或使用温度规则。面向 Apple Silicon，交付格式为 **DMG 内的 `AgenticFan.app`**，内含窗口、CLI 和所需运行时。用户不需要安装 Python，也不需要模型、API Key 或网络服务。
+
+**0.4.8 开发版。** 首次引导和菜单栏的「自定义曲线」「恢复系统自动」入口见[安装与运行](#安装与运行)。
 
 **0.4.7：应用运行期间持续控扇。** 首次调速在 App 内完成授权。短暂采样中断后，只有确认恢复系统自动、连续收到有效数据才会继续；手动恢复自动及硬件错误保持暂停。应用内曲线和阈值规则在应用运行且采样新鲜时持续控扇，不再每小时交还自动模式；手动 `fans set` 仍最多 3600 秒。见[服务与迁移说明](docs/helper.md)。
 
@@ -45,8 +47,11 @@ bash scripts/install-macos.sh --agent codex
 DMG 构建目标为 **Apple Silicon、macOS 15+**。取得构建产物后：
 
 1. 打开 `AgenticFan-<version>-arm64.dmg`，把 `AgenticFan.app` 拖入 `Applications`。
-2. 双击应用后，点击菜单栏 AgenticFan 图标查看概览；选择“打开主窗口”查看温度测点、风扇转速和模式。
-3. 选择风扇、目标 RPM 与持续秒数，点击设置；首次控扇时根据 App 提示完成系统授权。也可以点击“全部恢复自动”。
+2. 从“应用程序”打开 App。首次引导显示有效测点、风扇范围和登录自启状态。点击屏幕顶部菜单栏的风扇图标，选择“自定义曲线”。0.4.7 的曲线入口为“编辑…”。
+3. 左移节点可提前达到目标转速。每秒允许的变化越小，接近目标越慢。点击“保存并应用”后，按系统提示授权并检查已下发转速与实际反馈。只查看温度无需控扇授权。
+4. 关闭窗口后仍会运行。点击菜单栏的“恢复系统自动”并核对状态，已保存的节点会保留。旧版请进入编辑器选“系统自动”并保存。需要临时指定转速时，单独选择“限时调速”。
+
+<img src="docs/images/first-launch.png" width="452" alt="首次引导，模拟数据"> <img src="docs/images/curve-menu.png" width="310" alt="菜单栏的曲线反馈和恢复入口，模拟数据">
 
 正式 Release 使用 Developer ID 签名、Apple 公证与装订票据，安装器会验证镜像、校验和、应用签名与 Gatekeeper。Actions 仍提供带 `-dev` 的开发包，不能代替正式 Release；构建方法见 [macOS 打包说明](docs/macos-packaging.md)。仓库中的 Python 包用于开发。
 

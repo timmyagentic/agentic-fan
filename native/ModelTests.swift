@@ -26,6 +26,9 @@ struct ModelTests {
             assert(temperature(sensor.usableValue) == "—")
         }
         assert(temperature(.nan) == "—")
+        assert(Component(group: "cpu", name: "CPU", value: 45, sensorCount: 1, validCount: 1).isCurveSource)
+        assert(!Component(group: "unknown", name: "?", value: 45, sensorCount: 1, validCount: 1).isCurveSource)
+        assert(!Component(group: "cpu", name: "CPU", value: nil, sensorCount: 1, validCount: 0).isCurveSource)
         var receipt = ControlReceipt()
         receipt.receive(["event": "control_started", "data": ["target_rpm": 1600, "expires_at": "2026-10-18T13:54:10.123611+00:00"]])
         assert(receipt.started && receipt.target == 1600 && receipt.deadline != nil && receipt.recoveryRequired)
@@ -55,7 +58,11 @@ struct ModelTests {
         assert((preserved["rules"] as? [[String: Any]])?.first?["note"] as? String == "keep rule fields")
         assert(ruleDocumentEnabled(#"{"enabled":1}"#) == nil && ruleDocumentEnabled("invalid") == nil)
         var curveDraft = try CurveDraft(document: document, fans: [fan])
-        curveDraft.mode = .curve
+        assert(curveDraft.mode == .automatic)
+        curveDraft = try CurveDraft(document: document, fans: [fan], startCurve: true)
+        assert(curveDraft.mode == .curve && ruleDocumentEnabled(curveDraft.source) == false)
+        let existingRules = try CurveDraft(document: edited, fans: [fan], startCurve: true)
+        assert(existingRules.mode == .rules, "Never silently switch an active threshold policy")
         curveDraft.nodes = [CurveNode(60, 1200), CurveNode(80, 2200), CurveNode(90, 3200), CurveNode(100, 4500)]
         let curveJSON = try curveDraft.document(fans: [fan])
         let curveObject = try JSONSerialization.jsonObject(with: Data(curveJSON.utf8)) as! [String: Any]
@@ -75,6 +82,14 @@ struct ModelTests {
         assert(ruleDocumentEnabled(automaticJSON) == false, "Automatic mode must remain available even with an invalid draft")
         let runtime = try decoder.decode(RulesRuntime.self, from: Data(#"{"enabled":true,"status":"active","config_path":"/tmp/rules.json","loaded_revision":"abc","desired_rpm":4900,"active_rule_ids":["cpu-hot"],"control_confirmed":false}"#.utf8))
         assert(runtime.mayOwnControl && runtime.statusText == "温度规则已触发" && !runtime.controlConfirmed && runtime.config == nil)
+        let autoRuntime = #"{"enabled":false,"status":"disabled","config_path":"/tmp/rules.json","loaded_revision":"new","automatic_mode_verified":true,"control_active":false,"active_rule_ids":[],"control_confirmed":false,"config":{"version":1,"fan":0,"enabled":false,"rules":[]}}"#
+        let off = try decoder.decode(RulesRuntime.self, from: Data(autoRuntime.utf8))
+        let manual = try decoder.decode(Fan.self, from: Data(String(decoding: fanData, as: UTF8.self).replacingOccurrences(of: "auto", with: "manual").utf8))
+        assert(off.isAutomatic(fans: [fan]) && !off.isAutomatic(fans: [manual]) && !off.isAutomatic(fans: []))
+        assert(!runtime.isAutomatic(fans: [fan]) && runtime.disableArguments == ["--if-revision", "abc", "--wait", "8"])
+        assert(off.disableArguments == nil)
+        let unverified = try decoder.decode(RulesRuntime.self, from: Data(autoRuntime.replacingOccurrences(of: "true", with: "false").utf8))
+        assert(!unverified.isAutomatic(fans: [fan]))
         let feedbackDate = Date(timeIntervalSince1970: 1793448001)
         let feedbackJSON = #"{"status":"tracking","target_rpm":1316,"actual_rpm":1317,"sampled_at":"2026-10-31T12:00:00+00:00","pending_update":true}"#
         let feedback = try decoder.decode(ControlFeedback.self, from: Data(feedbackJSON.utf8))

@@ -26,6 +26,7 @@ final class Monitor: ObservableObject {
     @Published var rulesPath = ""
     @Published var rulesEditorError: String?
     @Published var rulesNotice: String?
+    @Published private var automaticRevision: String?
     @Published var rulesDraftRevision: String?
     @Published var rulesLoading = false
     @Published var rulesSaving = false
@@ -59,7 +60,27 @@ final class Monitor: ObservableObject {
     var fans: [Fan] { snapshot?.fans ?? [] }
     var prefix: [String] { demo ? ["--demo"] : [] }
     var rulesEnabled: Bool { snapshot?.rules?.enabled == true }
-    var rulesStatus: String { snapshot?.rules?.statusText ?? "正在读取规则…" }
+    var rulesStatus: String {
+        if restoring { return "正在恢复…" }
+        if activeFanID != nil { return receipt.recoveryRequired && !busy ? "尚未确认恢复" : "限时调速" }
+        guard let rules = snapshot?.rules else { return "正在读取状态…" }
+        guard rules.status == "disabled" else { return rules.statusText }
+        guard rules.isAutomatic(fans: fans) else {
+            return automaticRevision != nil && automaticRevision == rules.loadedRevision ? "尚未确认恢复" : "温控策略已关闭"
+        }
+        return automaticRevision != nil && automaticRevision == rules.loadedRevision ? "已恢复系统自动" : "系统自动"
+    }
+    var curveUnavailable: String? {
+        guard online else { return "正在读取风扇和温度…" }
+        guard !fans.isEmpty else { return "未检测到风扇，可继续查看温度。" }
+        guard fans.contains(where: { $0.canControl }) else { return "未检测到可用的调速接口或转速范围。" }
+        guard components.contains(where: { $0.isCurveSource }) else { return "暂时没有可用的温度读数。" }
+        return nil
+    }
+    var canOpenCurve: Bool {
+        online && !busy && !restoring && !rulesLoading && !rulesSaving && !rulesStopping &&
+            !receipt.recoveryRequired && (rulesEnabled || curveUnavailable == nil)
+    }
     var rulesSummary: String {
         if snapshot?.rules?.config?.mode == "curve", let curve = snapshot?.rules?.config?.curve { return curve.summary }
         let enabled = snapshot?.rules?.config?.rules.filter(\.enabled) ?? []
@@ -210,7 +231,7 @@ final class Monitor: ObservableObject {
            rules.status == "paused", ["HELPER_NOT_INSTALLED", "SERVICE_NOT_READY", "HELPER_ACCESS_DENIED"].contains(rules.pauseCode ?? "") { retry() }
     }
     func installHelper(then: (() -> Void)? = nil) {
-        guard !busy, serviceCommand == nil else { return }
+        guard !busy, !demo, serviceCommand == nil else { return }
         busy = true; error = nil; helperStatus = "正在检查控扇授权…"
         checkService("install") { [weak self] in
             guard let self else { return }
@@ -266,32 +287,56 @@ final class Monitor: ObservableObject {
             installHelper { [weak self] in self?.applyRules(document) }
         } else { applyRules(document) }
     }
+    // Never write a stale editor draft or force another controller's fans to auto.
+    func stopPolicy() {
+        guard !busy, !restoring, !rulesSaving, !rulesLoading, !rulesStopping, !hookSaving, !receipt.recoveryRequired,
+              let args = snapshot?.rules?.disableArguments else { return }
+        error = nil; rulesNotice = nil
+        submitRules(Command(ruleArguments("disable", args)), automatic: true, quickStop: true)
+    }
     private func applyRules(_ document: String) {
-        rulesSaving = true
         let revisionArguments = rulesDraftRevision.map { ["--if-revision", $0] } ?? []
         let task = Command(ruleArguments("apply", ["--stdin", "--wait", "8"] + revisionArguments), input: document)
+        submitRules(task, automatic: ruleDocumentEnabled(document) == false)
+    }
+    private func submitRules(_ task: Command, automatic: Bool, quickStop: Bool = false) {
+        rulesSaving = true
         rulesCommand = task
+        automaticRevision = nil
         var saved = false
         do {
             try task.run(event: { [weak self] message in
                 guard let self else { return }
                 if let failure = message["error"] as? [String: Any] {
-                    rulesEditorError = failure["message"] as? String ?? "规则未能保存。"
+                    let reason = failure["code"] as? String == "CONFIG_CONFLICT"
+                        ? "配置已更改，请核对当前状态后重试。" : failure["message"] as? String ?? "规则未能保存。"
+                    if quickStop { error = reason } else { rulesEditorError = reason }
                     return
                 }
                 guard message["ok"] as? Bool == true, let data = message["data"] as? [String: Any],
                       data["saved"] as? Bool == true else { return }
                 saved = true
+                if automatic { automaticRevision = data["revision"] as? String }
+                if quickStop {
+                    if data["loaded"] as? Bool != true { error = "已保存，尚未确认恢复。请检查风扇模式。" }
+                    return
+                }
                 rulesPath = data["path"] as? String ?? rulesPath
                 rulesDraftRevision = data["revision"] as? String
                 if let config = data["config"], let normalized = try? ruleDocument(config) { rulesDraft = normalized }
-                rulesNotice = data["loaded"] as? Bool == true ? "已保存，运行器已载入。" : "已保存；运行器尚未确认载入，请检查运行状态。"
+                rulesNotice = data["loaded"] as? Bool == true ? "已保存并载入" : "已保存，尚未确认载入。请检查风扇状态。"
             }, end: { [weak self] code in
                 guard let self else { return }
                 rulesSaving = false; rulesCommand = nil
-                if code != 0 || !saved { rulesEditorError = rulesEditorError ?? "规则未能保存（\(code)）。" }
+                if code != 0 || !saved {
+                    if quickStop { error = error ?? "未能关闭策略，请核对风扇状态。" }
+                    else { rulesEditorError = rulesEditorError ?? "规则未能保存（\(code)）。" }
+                }
             })
-        } catch { rulesSaving = false; rulesEditorError = error.localizedDescription }
+        } catch {
+            rulesSaving = false; rulesCommand = nil
+            if quickStop { self.error = error.localizedDescription } else { rulesEditorError = error.localizedDescription }
+        }
     }
     func set(_ fan: Fan, rpm: Int, duration: Int) {
         guard !busy, !rulesSaving, !rulesEnabled, !rulesRecoveryRequired, !receipt.recoveryRequired, online else { return }
@@ -386,8 +431,8 @@ struct FanPanel: View {
     var compact = false
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 10 : 14) {
-            if !compact { Text("风扇").font(.headline) }
-            if model.fans.isEmpty {
+            if !compact { controls; Divider(); Text("风扇").font(.headline) }
+            if model.fans.isEmpty && model.rulesEnabled {
                 Text(model.online ? "未检测到风扇" : "正在读取风扇…").foregroundStyle(.secondary)
             }
             ForEach(model.fans) { fan in
@@ -406,15 +451,17 @@ struct FanPanel: View {
                         if compact { Text(mode(fan)).font(.caption).foregroundStyle(fan.mode == "manual" ? Color.accentColor : .secondary) }
                     }
                     if !compact {
-                        Picker("风扇模式", selection: Binding<String>(
-                            get: { fan.mode },
-                            set: { mode in
-                                if mode == "auto" { model.restore(fanID: fan.id) }
-                                else if !model.busy && !model.receipt.recoveryRequired { model.selectedFan = fan }
-                            })) {
-                            Text("自动").tag("auto")
-                            Text("自定义…").tag("manual")
-                        }.pickerStyle(.segmented).labelsHidden().disabled(model.restoring || model.rulesEnabled || model.rulesSaving || model.rulesRecoveryRequired || !fan.canControl)
+                        if !model.rulesEnabled {
+                            Picker("风扇模式", selection: Binding<String>(
+                                get: { fan.mode },
+                                set: { mode in
+                                    if mode == "auto" { model.restore(fanID: fan.id) }
+                                    else if !model.busy && !model.receipt.recoveryRequired { model.selectedFan = fan }
+                                })) {
+                                Text("自动").tag("auto")
+                                Text("限时调速…").tag("manual")
+                            }.pickerStyle(.segmented).labelsHidden().disabled(model.restoring || model.rulesSaving || model.rulesRecoveryRequired || !fan.canControl)
+                        }
                         if model.busy && model.activeFanID == fan.id && model.receipt.started && !model.receipt.restored {
                             TimelineView(.periodic(from: .now, by: 1)) { context in
                                 let remaining = max(0, Int((model.receipt.deadline ?? context.date).timeIntervalSince(context.date)))
@@ -425,40 +472,60 @@ struct FanPanel: View {
                             }
                         } else {
                             Text(mode(fan)).font(.caption).foregroundStyle(.secondary)
-                            Text(model.rulesEnabled ? (model.snapshot?.rules?.config?.mode == "curve" ? "温控曲线启用时平滑调速" : "温度规则启用时由规则控制") : "定时调速结束后恢复自动").font(.caption).foregroundStyle(.secondary)
+                            if !model.rulesEnabled { Text("限时调速结束后恢复自动").font(.caption).foregroundStyle(.secondary) }
                         }
                     }
                 }.padding(compact ? 0 : 14).frame(maxWidth: .infinity, alignment: .leading)
                     .background(compact ? Color.clear : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
             }
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Image(systemName: "thermometer.medium").foregroundStyle(.secondary)
-                    Text(model.rulesStatus).font(.caption.weight(.medium))
-                    Spacer(minLength: 0)
-                    Button("编辑…") {
-                        if compact { AppDelegate.instance?.showMain() }
-                        model.showCurve = true
-                    }.font(.caption).buttonStyle(.plain).foregroundStyle(.blue).accessibilityLabel("编辑温控曲线")
+            if compact { controls }
+        }
+    }
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(model.rulesStatus, systemImage: "thermometer.medium").font(.subheadline.weight(.medium))
+                Spacer(minLength: 0)
+                if model.receipt.recoveryRequired || (model.rulesRecoveryRequired && !model.hasRunner) {
+                    Button("恢复系统自动") { model.restore(fanID: model.activeFanID) }.disabled(model.restoring)
+                } else if model.rulesEnabled {
+                    Button("恢复系统自动") { model.stopPolicy() }
+                        .disabled(model.rulesSaving || model.rulesLoading || model.rulesStopping || model.restoring ||
+                                  model.busy || model.hookSaving || model.snapshot?.rules?.disableArguments == nil)
                 }
+            }
+            if model.rulesEnabled {
                 Text(model.rulesSummary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if let rules = model.snapshot?.rules, let rpm = rules.desiredRpm {
-                    Text("\(rules.curveTargetRpm.map { "曲线 \($0) · 平滑目标" } ?? "目标") \(rpm) RPM").font(.caption).monospacedDigit()
-                    if rules.controlActive == true {
-                        TimelineView(.periodic(from: .now, by: 1)) { context in
-                            Text(rules.controlFeedback?.summary(at: context.date) ?? "等待转速反馈")
-                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-                if model.rulesRecoveryRequired && !model.hasRunner {
-                    Button("恢复系统自动") { model.restore() }.disabled(model.restoring)
+                PolicyFeedback(model: model)
+            } else if let reason = model.curveUnavailable {
+                Text(reason).font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button {
+                    if compact { AppDelegate.instance?.showMain() }
+                    model.showCurve = true
+                } label: {
+                    Text(model.rulesEnabled ? (model.snapshot?.rules?.config?.mode == "curve" ? "编辑温控曲线…" : "编辑温度规则…") : "自定义曲线…").frame(maxWidth: .infinity)
+                }.buttonStyle(.borderedProminent).disabled(!model.canOpenCurve)
+                if compact {
+                    let fan = model.fans.first { $0.canControl }
+                    Button("限时调速…") { AppDelegate.instance?.showMain(); model.selectedFan = fan }
+                        .disabled(model.busy || model.rulesEnabled || model.rulesSaving || model.rulesRecoveryRequired ||
+                                  model.restoring || model.receipt.recoveryRequired || fan == nil)
                 }
             }
         }
     }
-    func mode(_ fan: Fan) -> String { ["auto": "由系统自动调节", "manual": "手动模式", "unknown": "模式未知"][fan.mode] ?? "模式未知" }
+    func mode(_ fan: Fan) -> String {
+        if fan.mode == "manual" {
+            if model.activeFanID == fan.id { return "限时调速" }
+            if let rules = model.snapshot?.rules, rules.controlActive == true, rules.config?.fan == fan.id {
+                return rules.config?.mode == "curve" ? "曲线控制" : "温度规则控制"
+            }
+            return "手动模式"
+        }
+        return fan.mode == "auto" ? "由系统自动调节" : "模式未知"
+    }
 }
 
 struct SensorsPanel: View {
@@ -541,7 +608,7 @@ struct SpeedSheet: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("调整\(fan.title)").font(.headline)
+            Text("限时调速 · \(fan.title)").font(.headline)
             HStack {
                 Text("目标转速")
                 Spacer()
@@ -558,11 +625,14 @@ struct SpeedSheet: View {
                 Text("30 分钟").tag(1800)
                 Text("60 分钟").tag(3600)
             }
+            if !model.helperReady {
+                Text("首次调速需允许后台服务控制风扇。只查看温度无需授权。").font(.caption)
+            }
             Text("到期后恢复系统自动。关闭主窗口后，本次调速仍会在菜单栏中继续。").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("开始定时调速") { model.set(fan, rpm: Int(rpm), duration: seconds); dismiss() }
+                Button("开始限时调速") { model.set(fan, rpm: Int(rpm), duration: seconds); dismiss() }
                     .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                     .disabled(model.busy || model.rulesEnabled || model.rulesSaving || model.rulesRecoveryRequired || !model.online || !rpm.isFinite || rpm < (fan.minRpm ?? 1000) || rpm > (fan.maxRpm ?? 4900))
             }
@@ -766,16 +836,6 @@ struct MenuPanel: View {
                     Text(temperature(component.value, precise: false)).monospacedDigit()
                 }.font(.system(size: 12)).frame(height: 18)
             }
-            if (model.receipt.recoveryRequired && !model.receipt.restored) || (model.rulesRecoveryRequired && !model.hasRunner) {
-                Button { model.restore(fanID: model.activeFanID) } label: { Text(model.restoring ? "正在恢复…" : "恢复系统自动").frame(maxWidth: .infinity) }
-                    .buttonStyle(.borderedProminent).disabled(model.restoring)
-            } else if model.rulesEnabled {
-                Button { showMain(); model.showCurve = true } label: { Text("编辑温控曲线…").frame(maxWidth: .infinity) }
-                    .buttonStyle(.borderedProminent).disabled(model.rulesSaving || model.rulesStopping)
-            } else {
-                Button { showMain(); model.selectedFan = model.fans.first } label: { Text(model.busy ? "正在准备…" : "调整转速…").frame(maxWidth: .infinity) }
-                    .buttonStyle(.borderedProminent).disabled(model.busy || model.rulesSaving || model.rulesRecoveryRequired || model.fans.first?.canControl != true || !model.online)
-            }
             if let error = model.error { Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2) }
             Divider()
             HStack {
@@ -789,10 +849,11 @@ struct MenuPanel: View {
     func showMain() { AppDelegate.instance?.showMain() }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static weak var instance: AppDelegate?
     private var statusItem: NSStatusItem?
     private let popover = MenuPopover()
+    private var welcomeWindow: NSWindow?
     private var subscription: AnyCancellable?
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Keep the same menu-bar-only behavior for direct native launches too.
@@ -814,12 +875,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         subscription = Monitor.shared.$snapshot.sink { [weak self] sample in
             self?.statusItem?.button?.title = " \(rpmText(sample?.fans.first?.actualRpm)) RPM · \(temperature(sample?.temperatureOverview.first { $0.group == "cpu" }?.value, precise: false))"
         }
-        LoginItemSettings.shared.configureDefault()
+        let welcome = LoginItemSettings.shared.configureDefault()
         Monitor.shared.start()
+        if welcome { showWelcome() }
         if CommandLine.arguments.contains("--demo") && CommandLine.arguments.contains("--show-main-window") {
             DispatchQueue.main.async { self.showMain() }
         }
         if CommandLine.arguments.contains("--startup-smoke") { verifyStartup() }
+    }
+    private func showWelcome() {
+        let content = WelcomeView(model: Monitor.shared) { [weak self] setup in
+            if setup {
+                self?.showMain()
+                Monitor.shared.showCurve = true
+            } else { self?.welcomeWindow?.close() }
+        }
+        let window = NSWindow(contentViewController: NSHostingController(rootView: content))
+        window.delegate = self
+        window.title = "AgenticFan"
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        window.center()
+        welcomeWindow = window
+        window.makeKeyAndOrderFront(nil)
+    }
+    func windowWillClose(_ notification: Notification) {
+        if notification.object as? NSWindow === welcomeWindow { welcomeWindow = nil }
     }
     @objc func togglePopover(_ sender: Any?) {
         guard let button = statusItem?.button else { return }
@@ -827,6 +909,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         else { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
     }
     func showMain() {
+        welcomeWindow?.close()
         popover.performClose(nil)
         Monitor.shared.mainWindowRequest &+= 1
     }
@@ -919,7 +1002,8 @@ struct AgenticFanApplication: App {
             .restorationBehavior(.disabled)
             .onChange(of: model.mainWindowRequest) {
                 openWindow(id: "main")
-                NSApp.activate(ignoringOtherApps: true)
+                // Keep the automated window lifecycle check in the background.
+                if !CommandLine.arguments.contains("--startup-smoke") { NSApp.activate(ignoringOtherApps: true) }
             }
             .windowResizability(.contentSize)
             .windowToolbarStyle(.unifiedCompact)
