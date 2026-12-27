@@ -25,6 +25,8 @@ struct CurveSheet: View {
     @State private var draft = CurveDraft()
     @State private var selected: UUID?
     @State private var savedDraft: CurveDraft?
+    @State private var previewDocument = ""
+    @State private var showPreview = false
     @State private var loadError: String?
     private var locked: Bool { model.rulesLoading || model.rulesSaving || model.busy || model.rulesStopping }
     private var fan: Fan? { model.fans.first { $0.id == draft.fan } }
@@ -151,17 +153,27 @@ struct CurveSheet: View {
                 Button("重新读取") { model.reloadRules() }.disabled(locked)
                 if locked { ProgressView().controlSize(.small) }
                 Spacer()
+                if draft.mode == .curve {
+                    Button("预览变化…") {
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                        DispatchQueue.main.async {
+                            do { previewDocument = try draft.document(fans: model.fans); showPreview = true }
+                            catch { loadError = error.localizedDescription }
+                        }
+                    }.disabled(locked || draft.source.isEmpty || issue != nil || model.rulesChangedExternally || !model.online)
+                }
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.rulesSaving || model.busy)
                 Button(model.rulesSaving ? "正在应用…" : "保存并应用") {
                     NSApp.keyWindow?.makeFirstResponder(nil)
                     DispatchQueue.main.async {
-                        do { model.rulesDraft = try draft.document(fans: model.fans); model.saveRules() }
+                        do { model.rulesDraft = try draft.document(fans: model.fans); model.saveRules(checked: draft.mode == .curve) }
                         catch { loadError = error.localizedDescription }
                     }
                 }.buttonStyle(.borderedProminent)
                     .disabled(locked || draft.source.isEmpty || issue != nil || model.rulesChangedExternally || model.restoring || !model.online)
             }
         }.padding(22).frame(width: 660, height: 690)
+            .sheet(isPresented: $showPreview) { EditorPreview(model: model, document: previewDocument) }
             .onAppear { model.reloadRules() }
             .onChange(of: model.rulesLoading) { _, loading in
                 if !loading && model.rulesEditorError == nil {

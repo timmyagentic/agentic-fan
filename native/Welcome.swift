@@ -46,6 +46,10 @@ struct WelcomeView: View {
             Divider()
             HStack {
                 Button("留在菜单栏") { finish(false) }.keyboardShortcut(.cancelAction)
+                Button("连接 Agent…") {
+                    AppDelegate.instance?.showMain()
+                    model.showAgent = true
+                }
                 Spacer()
                 if model.curveUnavailable == nil || model.rulesEnabled {
                     Button(model.rulesEnabled ? "查看温控策略" : "设置温控曲线") { finish(true) }

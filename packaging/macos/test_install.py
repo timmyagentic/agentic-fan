@@ -114,6 +114,20 @@ def main():
         assert demo["simulated"] and demo["data"]["monitoring_available"]
         assert demo["schema_version"] == 2 and demo["data"]["status"] == "limited"
         assert demo["data"]["valid_sensor_count"] == 3 and demo["data"]["sensor_summary"]["unverified"] == 1
+        # Release installs may be older. Exercise the integrated workflow on the local candidate.
+        if args.dmg and info["CFBundleShortVersionString"] == runpy.run_path(str(ROOT / "agenticfan/__init__.py"))["__version__"]:
+            check = json.loads(run(binary, "agent", "status", "--target", "both", "--user-root", user).stdout)
+            assert check["data"]["connected"] and check["data"]["client_loaded"] is None
+            demo_env["AGENTICFAN_RULES_PATH"] = str(work / "demo/agent-test.json")
+            report = json.loads(run(binary, "--demo", "agent", "analyze", "--seconds", "1", "--share", env=demo_env).stdout)
+            assert report["simulated"] and report["data"]["valid_count"] > 0
+            initial = json.loads(run(binary, "--demo", "rules", "show", env=demo_env).stdout)["data"]
+            draft = dict(initial["config"], enabled=True, mode="curve", curve={"sensor_group":"cpu","nodes":[
+                {"temperature_celsius":60, "target_rpm":1200}, {"temperature_celsius":90,"target_rpm":4000}]})
+            result = json.loads(run(binary, "--demo", "rules", "propose", "--stdin", "--if-revision", initial["revision"],
+                                    "--recording", "latest", input=json.dumps(draft), env=demo_env).stdout)["data"]
+            assert result["replay"] and not result["applied"] and not Path(demo_env["AGENTICFAN_RULES_PATH"]).exists()
+            print("PASS: Agent files, observation, hardware preview and inert draft")
         controlled = run(binary, "--demo", "fans", "set", "--fan", "all", "--rpm", "3000", "--duration", "1", env=demo_env)
         assert json.loads(controlled.stdout.splitlines()[-1])["data"]["automatic_mode_verified"]
         runpy.run_path(str(ROOT / 'packaging/macos/build.py'))['hook_smoke'](binary, work, demo_env)

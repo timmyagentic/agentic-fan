@@ -18,6 +18,7 @@ def build(output):
                     str(ROOT / 'native/MenuPopover.swift'), str(ROOT / 'native/LoginItem.swift'),
                     str(ROOT / 'native/HookDocument.swift'), str(ROOT / 'native/HookCodeEditor.swift'), str(ROOT / 'native/Hooks.swift'),
                     str(ROOT / 'native/CurveEditor.swift'), str(ROOT / 'native/Welcome.swift'),
+                    str(ROOT / 'native/AgentCenter.swift'),
                     str(ROOT / 'native/AgenticFanUI.swift'),
                     '-framework', 'SwiftUI', '-framework', 'AppKit', '-framework', 'ServiceManagement',
                     '-o', str(output)], check=True)

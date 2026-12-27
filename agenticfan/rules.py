@@ -131,7 +131,7 @@ def load(path):
     return Document(path, config, hashlib.sha256(raw).hexdigest(), generation, exists)
 
 
-def atomic_json(path, value, durable=False):
+def atomic_json(path, value, durable=False, before_replace=None):
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = None
@@ -144,20 +144,40 @@ def atomic_json(path, value, durable=False):
             stream.flush()
             if durable:
                 os.fsync(stream.fileno())
+        if before_replace:
+            before_replace(Path(temporary))
         os.replace(temporary, path)
     finally:
         if temporary:
             temporary.unlink(missing_ok=True)
 
 
-def save(path, config, expected_revision=None):
+def save(path, config, expected_revision=None, *, expected_generation=None):
     config = validate(config)  # Reject before creating directories or replacing bytes.
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with lock(path.parent, "." + path.name + ".writer.lock"):
-        if expected_revision is not None and load(path).revision != expected_revision:
+        from . import history
+        try:
+            before = load(path)
+        except AgenticFanError:
+            if expected_revision is not None or expected_generation is not None:
+                raise
+            before = None  # Allow explicit repair of malformed settings.
+        if ((expected_revision is not None and before.revision != expected_revision) or
+                (expected_generation is not None and before.generation != expected_generation)):
             raise AgenticFanError("CONFIG_CONFLICT", "Rules changed since they were read. Reload and merge your edits before applying.", 6)
-        atomic_json(path, config, durable=True)
+        def remember(temporary):
+            staged = load(temporary)
+            if not before:
+                return
+            try:
+                history.record(before, staged, config)
+            except (OSError, ValueError, AgenticFanError):
+                # An unavailable history must never trap a user in active control.
+                if config["enabled"]:
+                    raise
+        atomic_json(path, config, durable=True, before_replace=remember)
         return load(path)
 
 

@@ -28,6 +28,10 @@
 
 **原生界面与监测。** 已包含全屏菜单栏弹窗修复。 原生 SwiftUI 主窗口与菜单栏弹窗保留紧凑布局。 紧凑双栏、搜索与测点详情、有限时调速弹窗、实际/目标转速和倒计时共用同一条后台数据流。关闭主窗口后在菜单栏继续运行；退出前如有本应用发起的调速，须确认恢复自动模式。 本机 M4 的 65 个测点可识别为 CPU、GPU、内存、SSD、无线网络与电源管理，其余测点保留为未知。命名依据与范围见 [传感器名称说明](docs/sensor-labels.md)。控扇服务获准后，Agent 无需 sudo 或重复弹窗即可控扇。 修复 SMC 异步读回导致的调速/恢复误报。已在 Mac16,10、macOS 27.0 上验证 1600 RPM 短时调速、到期恢复、主动恢复与 CLI 被终止后的恢复；其他机型、睡眠及 Ftst 路径仍未验收。详见 [硬件验收记录](docs/hardware-validation.md) 和 [温度有效性说明](docs/temperature-validation.md)。
 
+## 让 Agent 看一次编译
+
+0.4.8 开发版在菜单栏提供“Agent 与温控”。连接 Codex 或 Claude Code，试试问“编译时风扇突然很响，帮我只读观察一分钟”。用同一段温度记录预览候选曲线，确认后再应用。可从调整记录撤销上一次策略变化。[查看完整操作与权限](docs/agent-workflow.md)
+
 ## 给 Agent 一句话安装
 
 > 请按 https://github.com/timmyagentic/agentic-fan/blob/main/INSTALL.md 安装最新正式版 AgenticFan App、CLI 和当前 Agent 的 skill，保留已有配置，最后只读检查真实温度和风扇接口，并报告版本、安装路径与未完成项。
