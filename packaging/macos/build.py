@@ -161,19 +161,26 @@ def smoke(executable: Path, directory: Path, gui=True):
 SERVICE_PLIST = 'io.github.timmyagentic.agenticfan.control.plist'
 
 
-def bundle_service(app, work, identity, env):
+def bundle_service(app, work, identity, env, signed_worker=None):
     """Keep the user CLI fast; bundle a dedicated one-file worker for root."""
     macos = app / 'Contents/MacOS'
-    run(sys.executable, '-m', 'PyInstaller', '--onefile', '--clean', '--noconfirm',
-        '--name', 'AgenticFanControlWorker', '--target-arch', 'arm64',
-        '--specpath', work / 'service-spec', '--workpath', work / 'service-build',
-        '--distpath', work / 'service-product', '--paths', ROOT,
-        *(['--codesign-identity', identity] if identity else []),
-        ROOT / 'packaging/macos/service_launcher.py', cwd=ROOT, env=env)
     worker = macos / 'AgenticFanControlWorker'
-    shutil.copy2(work / 'service-product' / worker.name, worker)
     signing = ['--options', 'runtime', '--timestamp'] if identity else []
-    run('codesign', '--force', '--sign', identity or '-', *signing, worker)
+    if signed_worker:
+        shutil.copy2(signed_worker, worker)
+        run('codesign', '--verify', '--strict', '-R',
+            '=anchor apple generic and certificate leaf[subject.OU] = "4356B4HF9R" '
+            'and identifier "io.github.timmyagentic.agenticfan.worker"', worker)
+        run(worker, '--service-info')
+    else:
+        run(sys.executable, '-m', 'PyInstaller', '--onefile', '--clean', '--noconfirm',
+            '--name', 'AgenticFanControlWorker', '--target-arch', 'arm64',
+            '--specpath', work / 'service-spec', '--workpath', work / 'service-build',
+            '--distpath', work / 'service-product', '--paths', ROOT,
+            *(['--codesign-identity', identity] if identity else []),
+            ROOT / 'packaging/macos/service_launcher.py', cwd=ROOT, env=env)
+        shutil.copy2(work / 'service-product' / worker.name, worker)
+        run('codesign', '--force', '--sign', identity or '-', *signing, worker)
     digest = hashlib.sha256(worker.read_bytes()).hexdigest()
     bootstrap = macos / 'AgenticFanService'
     run('xcrun', 'clang', '-O2', '-Wall', '-Werror', '-Wno-deprecated-declarations',
@@ -196,7 +203,10 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, default=ROOT / "dist" / "macos")
     parser.add_argument("--identity", help="Installed Developer ID Application signing identity")
     parser.add_argument("--notary-profile", help="Existing notarytool keychain profile; requires --identity")
+    parser.add_argument("--central-worker", type=Path, help="Use a centrally signed worker and stage the app only")
     args = parser.parse_args(argv)
+    if args.central_worker and (args.identity or args.notary_profile):
+        parser.error("Central and local signing modes are mutually exclusive")
     if sys.platform != "darwin" or platform.machine() != "arm64":
         parser.error("DMG builds require an Apple Silicon Mac running macOS 15 or later; Linux cannot produce this artifact.")
     if int(platform.mac_ver()[0].split(".")[0]) < 15:
@@ -242,8 +252,8 @@ def main(argv=None):
         info_path = app / "Contents/Info.plist"
         info = plistlib.loads(info_path.read_bytes())
         info['CFBundleExecutable'] = 'AgenticFanUI'
-        info['AgenticFanDevelopmentService'] = not bool(args.notary_profile)
-        info['AgenticFanServiceBuild'] = bundle_service(app, work, args.identity, env)
+        info['AgenticFanDevelopmentService'] = not bool(args.notary_profile or args.central_worker)
+        info['AgenticFanServiceBuild'] = bundle_service(app, work, args.identity, env, args.central_worker)
         info_path.write_bytes(plistlib.dumps(info))
         signing = ["--options", "runtime", "--timestamp"] if args.identity else []
         run("codesign", "--force", "--sign", args.identity or "-", *signing, executable)
@@ -251,6 +261,9 @@ def main(argv=None):
         run("codesign", "--force", "--sign", args.identity or "-", *signing, app)
         run("codesign", "--verify", "--deep", "--strict", app)
         smoke(executable, work)
+        if args.central_worker:
+            run("ditto", app, output / "AgenticFan.app")
+            return 0
         if args.notary_profile:
             archive = work / "AgenticFan.zip"
             run("ditto", "-c", "-k", "--keepParent", app, archive)
