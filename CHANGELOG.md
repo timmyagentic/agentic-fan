@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- Verify that the notarized installer contains the exact worker authorized by the native service.
+## 0.4.9 — 2026-12-29
+
+- Sign the runtime libraries and fan control worker before building the native service. Verify that the notarized DMG contains the exact worker the service expects. Fan control policies are unchanged.
+
+## 0.4.8 — 2026-12-28
 
 - Connect Codex or Claude Code from the app, analyze a bounded workload, compare a local draft against observed RPM, and undo the last matching policy change. Checked curve application verifies the device, runner and service.
 
