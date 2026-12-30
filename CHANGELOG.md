@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep the original control failure in rules status. Resume an interrupted curve only after two fresh automatic-mode readings and the guardian ownership checks. Respect external stops and conflicts.
+
 ## 0.4.9 — 2026-12-29
 
 - Sign the runtime libraries and fan control worker before building the native service. Verify that the notarized DMG contains the exact worker the service expects. Fan control policies are unchanged.

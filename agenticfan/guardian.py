@@ -154,7 +154,10 @@ def run_session(hw: Hardware, directory, indices, rpm, duration, experimental_ft
                         hw.restore(indices, experimental_ftst)
                 except AgenticFanError as restore_error:
                     if primary_error:
-                        restore_error.details["initial_error"] = str(primary_error)
+                        restore_error.details["initial_error"] = (primary_error.as_dict()
+                            if isinstance(primary_error, AgenticFanError) else str(primary_error))
+                    elif reason != "expired":
+                        restore_error.details["stop_reason"] = reason
                     primary_error = restore_error
         if primary_error:
             raise primary_error

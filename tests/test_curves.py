@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -105,6 +106,92 @@ class CurveTests(unittest.TestCase):
             runner.tick(cool, 4)
             self.assertTrue(control.cancelled.is_set())
 
+    def interrupted(self, code='RESTORE_UNCONFIRMED', reason=None, mode='manual', details=None):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / 'rules.json'
+        rules.save(path, configuration())
+        runner = rules.Runner(path, True, FakeControl)
+        self.addCleanup(runner.hooks.close)
+        runner.tick(sample(), 0)
+        ended = runner.control
+        ended.error = {'code': code, 'message': 'original failure', 'details': details or {}}
+        ended.reason, ended.exit_code = reason, 7
+        return runner, runner.tick(sample(mode=mode), 1)
+
+    def test_late_auto_reacquires_curve_from_actual_rpm_and_keeps_original_error(self):
+        runner, state = self.interrupted(details={'source': 'guardian'})
+        self.assertEqual(state['status'], 'paused')
+        self.assertFalse(state['automatic_mode_verified'])
+        self.assertFalse(state['control_active'])
+        self.assertEqual(state['last_control_error']['code'], 'RESTORE_UNCONFIRMED')
+        self.assertEqual(state['last_control_error']['details'], {'source': 'guardian'})
+        self.assertEqual(runner.tick(sample(), 2)['status'], 'paused')
+        new = sample()
+        new['fans'][0]['actual_rpm'] = 2790
+        active = runner.tick(new, 3)
+        self.assertTrue(active['control_active'])
+        self.assertEqual(active['desired_rpm'], 2790)
+        self.assertEqual(active['last_control_error'], state['last_control_error'])
+        self.assertIsNone(active['error'])
+        self.assertFalse(active['control_confirmed'])
+
+    def test_curve_recovery_requires_distinct_fresh_clean_reads_even_after_reapply(self):
+        runner, _ = self.interrupted('SMC_IO_ERROR', mode='auto')
+        for i, data, fresh in [(2, sample(), True), (2, sample(), True),
+                               (3, sample(), False), (4, sample(), True),
+                               (5, sample(status='invalid'), True), (6, sample(), True),
+                               (10, sample(), True)]:
+            self.assertFalse(runner.tick(data, i, fresh)['control_active'])
+        rules.save(runner.path, configuration())
+        self.assertFalse(runner.tick(sample(), 11)['control_active'])
+        self.assertTrue(runner.tick(sample(), 12)['control_active'])
+
+    def test_curve_recovery_respects_other_owners_and_stop(self):
+        for code, reason, details in [
+            ('CONTROL_LOST', None, {}), ('CONTROL_CONFLICT', None, {}),
+            ('CONTROL_BUSY', None, {}), ('CONTROL_NOT_CONFIRMED', None, {}),
+            ('RESTORE_FAILED', None, {'initial_error': {'code':'CONTROL_LOST'}}),
+            ('RESTORE_FAILED', None, {'stop_reason': 'external_auto'}),
+            ('RESTORE_UNCONFIRMED', 'external_auto', {}),
+            ('RESTORE_UNCONFIRMED', 'signal', {})]:
+            with self.subTest(code=code, reason=reason, details=details):
+                runner, state = self.interrupted(code, reason, details=details)
+                self.assertEqual(state['last_control_error']['code'], code)
+                for i in range(2, 6):
+                    self.assertFalse(runner.tick(sample(), i)['control_active'])
+        runner, _ = self.interrupted()
+        runner.tick(sample(), 2)
+        runner.tick(sample(mode='unknown'), 2.5)
+        self.assertEqual(runner.tick(sample(mode='manual'), 3)['pause_code'], 'CONTROL_CONFLICT')
+        for i in range(4, 8):
+            self.assertFalse(runner.tick(sample(), i)['control_active'])
+
+    def test_curve_recovery_waits_out_unreadable_or_manual_fan(self):
+        runner, _ = self.interrupted()
+        for now, mode in enumerate(['manual', 'unknown', 'auto', 'auto'], 2):
+            data = sample(mode=mode)
+            if now == 4:
+                data['fans'][0]['errors'] = [{'code': 'SMC_IO_ERROR'}]
+            self.assertFalse(runner.tick(data, now)['control_active'])
+        self.assertTrue(runner.tick(sample(), 6)['control_active'])
+
+    def test_curve_recovery_cannot_override_disable_or_loop_before_tracking(self):
+        runner, _ = self.interrupted()
+        conf = configuration()
+        conf['enabled'] = False
+        rules.save(runner.path, conf)
+        for i in range(2, 5):
+            self.assertFalse(runner.tick(sample(), i)['control_active'])
+        self.assertTrue(runner.automatic_verified)
+        runner, _ = self.interrupted('RESTORE_FAILED', 'lease_expired')
+        runner.tick(sample(), 2)
+        self.assertTrue(runner.tick(sample(), 3)['control_active'])
+        runner.control.error = {'code':'RESTORE_UNCONFIRMED', 'message':'connection lost'}
+        runner.control.exit_code = 7
+        for i in range(4, 9):
+            self.assertFalse(runner.tick(sample(), i)['control_active'])
+
     def test_current_target_confirmation_ignores_old_target_receipts(self):
         # Exercise receipt consumption without starting a control thread.
         import threading
@@ -181,12 +268,36 @@ class CurveTransportTests(unittest.TestCase):
             conf['curve']['ramp_rpm_per_second'] = 100
             config.write_text(json.dumps(conf))
             environment = dict(os.environ, AGENTICFAN_DEMO_DIR=str(root / 'runtime'))
-            result = subprocess.run([sys.executable, '-m', 'agenticfan', '--demo', 'rules', 'run',
-                                     '--config', str(config), '--count', '9'], capture_output=True,
-                                    text=True, env=environment, timeout=15)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            messages = [json.loads(line) for line in result.stdout.splitlines()]
+            command = [sys.executable, '-m', 'agenticfan', '--demo', 'rules', 'run',
+                       '--config', str(config), '--parent-watch']
+            # Feedback describes the previous target. Keep the same session alive
+            # until the final request is confirmed, without blocking on a full pipe.
+            with tempfile.TemporaryFile(mode='w+') as events, subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=events, stderr=subprocess.PIPE,
+                    text=True, env=environment) as process:
+                try:
+                    deadline = time.monotonic() + 15
+                    confirmed = False
+                    while process.poll() is None and time.monotonic() < deadline:
+                        live = rules.status(config)
+                        if live.get('desired_rpm') == 1200 and live.get('control_confirmed'):
+                            confirmed = True
+                            break
+                        time.sleep(.05)
+                    # EOF requests a graceful stop and automatic-mode restoration.
+                    _, stderr = process.communicate(timeout=5)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+                self.assertEqual(process.returncode, 0, stderr)
+                events.seek(0)
+                messages = [json.loads(line) for line in events]
             self.assertTrue(all(m['simulated'] and m['ok'] for m in messages))
+            self.assertEqual(messages[-1]['event'], 'rules_finished')
+            self.assertTrue(messages[-1]['data']['automatic_mode_verified'])
+            state = json.loads((root / 'runtime/state.json').read_text())
+            self.assertEqual(state['F0Md'], '00')
             samples = [m['data'] for m in messages if m.get('event') == 'sample']
             goals = [s['rules']['desired_rpm'] for s in samples]
             self.assertEqual(goals[0], 1800)
@@ -195,10 +306,11 @@ class CurveTransportTests(unittest.TestCase):
             max_step = 2 * conf['curve']['ramp_rpm_per_second']
             self.assertTrue(all(0 <= a - b <= max_step for a, b in zip(goals, goals[1:])), goals)
             self.assertTrue(all(s['rules']['status'] == 'active' for s in samples))
-            self.assertTrue(samples[-1]['rules']['control_confirmed'])
-            self.assertTrue(messages[-1]['data']['automatic_mode_verified'])
-            state = json.loads((root / 'runtime/state.json').read_text())
-            self.assertEqual(state['F0Md'], '00')
+            last = samples[-1]['rules']
+            self.assertTrue(confirmed, f"Final target not confirmed within 15s: {last['control_feedback']}")
+            self.assertTrue(last['control_confirmed'])
+            self.assertEqual(last['control_feedback']['target_rpm'], 1200)
+            self.assertFalse(last['control_feedback']['pending_update'])
 
 
 if __name__ == '__main__':
