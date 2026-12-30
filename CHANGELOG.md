@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.10 — 2026-12-30
+
 - Keep the original control failure in rules status. Resume an interrupted curve only after two fresh automatic-mode readings and the guardian ownership checks. Respect external stops and conflicts.
 
 ## 0.4.9 — 2026-12-29
