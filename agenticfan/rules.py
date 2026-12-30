@@ -365,7 +365,10 @@ class Control:
                                output=self.messages.put, cancel_event=self.cancelled,
                                heartbeat=self.heartbeat_alive, target_update=self.take_target)
         except Exception as exc:
-            error = exc if isinstance(exc, AgenticFanError) else AgenticFanError("RULE_CONTROL_ERROR", str(exc))
+            if isinstance(exc, ConnectionError):
+                error = AgenticFanError("RESTORE_UNCONFIRMED", str(exc), 7, cause=type(exc).__name__)
+            else:
+                error = exc if isinstance(exc, AgenticFanError) else AgenticFanError("RULE_CONTROL_ERROR", str(exc))
             self.messages.put(failure(error, self.demo))
             code = error.exit_code
         finally:
@@ -389,7 +392,7 @@ class Control:
             if data.get("automatic_mode_verified") is True:
                 self.restored = True
                 self.reason = data.get("reason")
-            if message.get("error"):
+            if message.get("error") and self.error is None:
                 self.error = message["error"]
         self.feedback_state()
         return self.exit_code is not None
@@ -428,6 +431,26 @@ class Control:
         self.fresh_until = time.monotonic() + 3
 
 
+def _retryable_curve_failure(ended, reason, transient):
+    # Only a previously started session may recover. In particular, never
+    # interpret a rejected acquisition or an explicit auto request as a dropout.
+    if not ended.started or (reason is not None and not transient):
+        return False
+    if ended.cancelled.is_set() and not transient:
+        return False
+    failure = ended.error or {}
+    details = failure.get("details", {})
+    if details.get("initial_error"):
+        return False
+    if any(item.get("code") in ("FTST_STILL_ACTIVE", "RESTORE_CONFLICT")
+           for item in details.get("failures", [])):
+        return False
+    return failure.get("code") in {
+        "RESTORE_UNCONFIRMED", "RESTORE_FAILED", "SMC_IO_ERROR", "SMC_COMMAND_FAILED",
+        "SMC_SHORT_RESPONSE",
+    } or (not failure and not ended.restored and ended.exit_code == 7)
+
+
 class Runner:
     def __init__(self, path, demo=False, control_factory=Control):
         self.path, self.demo, self.control_factory = Path(path), demo, control_factory
@@ -440,14 +463,38 @@ class Runner:
         self.recovering = False
         self.pause_code = None
         self.last_interruption = None
+        self.last_control_error = None
+        self.pending_restore_fan = None
+        self.saw_auto = False
+        self.awaiting_tracking = False
         self.first_fresh = None
         self.hooks = HookDispatcher()
+
+    def _check_late_restore(self, sample, now, fresh):
+        # This is read-only. Never force auto to take a fan back. Check the
+        # original fan even if settings change while its receipt is missing.
+        fan = next((f for f in sample.get("fans", []) if f["id"] == self.pending_restore_fan), None)
+        if fan and fan.get("mode") == "manual" and self.saw_auto:
+            self.pause_code = "CONTROL_CONFLICT"
+            self.pause = "Fan returned to manual control during recovery. Reapply after verifying ownership."
+        if (not fresh or not fan or fan.get("mode") != "auto" or fan.get("errors")
+                or not fan.get("control_available") or not _number(fan.get("actual_rpm"))):
+            self.first_fresh = None
+            return
+        self.saw_auto = True
+        if self.first_fresh is not None and 0 < now - self.first_fresh <= 3:
+            self.pending_restore_fan = None
+            self.automatic_verified = True
+            self.first_fresh = None
+        else:
+            self.first_fresh = now
 
     def tick(self, sample, now, fresh=True):
         error = None
         try:
             doc = load(self.path)
-            if self.document is None or doc.generation != self.document.generation:
+            changed = self.document is None or doc.generation != self.document.generation
+            if changed or self.evaluator is None:
                 if self.document and (self.document.config.get("hook") != doc.config.get("hook")
                                       or self.document.config.get("mode", "rules") != doc.config.get("mode", "rules")
                                       or not doc.config["enabled"]):
@@ -457,11 +504,13 @@ class Runner:
                 else:
                     self.evaluator.reconfigure(doc.config)
                 self.document = doc
-                self.pause = None
+                if changed:
+                    self.pause = None
+                    self.first_fresh = None
+                    self.awaiting_tracking = False
             config = self.document.config
             if not config["enabled"]:
                 self.recovering = False
-                self.first_fresh = None
             if fresh:
                 decision = self.evaluator.evaluate(sample, now)
             else:
@@ -473,21 +522,24 @@ class Runner:
             decision = {"desired_rpm": None, "active_rule_ids": [], "cooling": False, "readings": {}, "rule_states": []}
             config = None
             error = str(exc)
-            self.document = self.evaluator = None
+            self.evaluator = None  # A failed sample is not an explicit configuration reapply.
             self.hooks.cancel()
         self.last_fan = next((fan for fan in sample.get("fans", [])
                               if fan["id"] == (config or {}).get("fan", getattr(self.control, "fan", -1))), None)
         just_restored = False
+        if self.pending_restore_fan is not None:
+            self._check_late_restore(sample, now, fresh and not error and decision.get("readings_available"))
         if self.control and self.control.poll():
             ended = self.control
             # Readback can independently establish auto even after an error
             # envelope (which is never promoted into successful actuation).
             old_fan = next((fan for fan in sample.get("fans", []) if fan["id"] == ended.fan), None)
-            verified = ended.restored or bool(old_fan and old_fan.get("mode") == "auto")
+            verified = ended.restored or bool(old_fan and old_fan.get("mode") == "auto"
+                                              and (fresh or self.control_mode != "curve"))
             just_restored = verified
             self.automatic_verified = verified or (not ended.started and ended.exit_code in (0, 2, 3, 4, 6))
             local_reason = getattr(ended, "local_stop_reason", None)
-            reason = ended.reason
+            reason = ended.reason or (ended.error or {}).get("details", {}).get("stop_reason")
             if local_reason and reason in (None, "cancelled", "client_disconnected"):
                 reason = local_reason
             error_code = (ended.error or {}).get("code")
@@ -495,6 +547,13 @@ class Runner:
             transient = reason in ("sample_timeout", "readings_unavailable", "lease_expired", "observation_gap")
             if reason is None and (ended.exit_code == 130 or error_code == "CONTROL_CANCELLED"):
                 reason = "requested" if cancelled else "unknown_cancel"
+            if ended.error or not self.automatic_verified:
+                self.last_control_error = {
+                    **(ended.error or {"code": "RESTORE_UNCONFIRMED",
+                                      "message": "No automatic-mode receipt was received."}),
+                    "exit_code": ended.exit_code, "fan": ended.fan,
+                    "reason": reason, "timestamp": time.time(),
+                }
             self.pause_code = error_code
             if reason and reason != "expired":
                 self.last_interruption = reason
@@ -512,9 +571,24 @@ class Runner:
             if not self.automatic_verified:
                 self.pause_code = "RESTORE_UNCONFIRMED"
                 self.pause = "Automatic restoration was not verified. Restore automatic mode and inspect fan state."
+            if self.control_mode == "curve":
+                retry = (not self.awaiting_tracking and config and config["enabled"]
+                         and config.get("mode") == "curve" and config["fan"] == ended.fan
+                         and _retryable_curve_failure(ended, reason, transient))
+                if retry or not self.automatic_verified:
+                    # The exit snapshot predates poll(). Start counting on the next tick.
+                    self.pending_restore_fan = ended.fan
+                    self.saw_auto = verified
+                    self.first_fresh = None
+                    self.recovering = False
+                if retry:
+                    self.pause = None
+                    self.awaiting_tracking = True
             self.control = None
             self.control_mode = None
         desired = decision["desired_rpm"] if not error and not self.pause else None
+        if self.pending_restore_fan is not None:
+            desired = None
         if self.recovering:
             # Never resume on stale data or take over another manual owner. Two
             # distinct, consecutive observations avoid flapping after wake/gaps.
@@ -576,6 +650,9 @@ class Runner:
             state = "error"
         elif self.pause:
             state = "paused"
+        elif self.pending_restore_fan is not None:
+            state = "paused"
+            error = "Waiting for two fresh readings to verify automatic fan control."
         elif not config["enabled"]:
             state = "disabled"
         elif not decision.get("readings_available", True):
@@ -587,6 +664,8 @@ class Runner:
         else:
             state = "watching"
         feedback = self.control.feedback_state() if self.control else None
+        if feedback and feedback["status"] == "tracking":
+            self.awaiting_tracking = False
         confirmed = bool(self.control and self.control.confirmed and config
                          and self.control.fan == config["fan"]
                          and self.control.rpm == decision["desired_rpm"]
@@ -606,7 +685,9 @@ class Runner:
                 "loaded_revision": self.document.revision if self.document else None,
                 "loaded_generation": self.document.generation if self.document else None,
                 **decision, "desired_rpm": decision["desired_rpm"] if desired is not None else None,
-                "last_interruption": self.last_interruption, "pause_code": self.pause_code if self.pause else None,
+                "last_interruption": self.last_interruption, "last_control_error": self.last_control_error,
+                "pause_code": self.pause_code if self.pause else (
+                    "RESTORE_UNCONFIRMED" if self.pending_restore_fan is not None else None),
                 "error": error or self.pause,
                 "hook": self.hooks.status(),
                 "control_confirmed": confirmed,

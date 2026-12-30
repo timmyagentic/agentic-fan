@@ -105,6 +105,92 @@ class CurveTests(unittest.TestCase):
             runner.tick(cool, 4)
             self.assertTrue(control.cancelled.is_set())
 
+    def interrupted(self, code='RESTORE_UNCONFIRMED', reason=None, mode='manual', details=None):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / 'rules.json'
+        rules.save(path, configuration())
+        runner = rules.Runner(path, True, FakeControl)
+        self.addCleanup(runner.hooks.close)
+        runner.tick(sample(), 0)
+        ended = runner.control
+        ended.error = {'code': code, 'message': 'original failure', 'details': details or {}}
+        ended.reason, ended.exit_code = reason, 7
+        return runner, runner.tick(sample(mode=mode), 1)
+
+    def test_late_auto_reacquires_curve_from_actual_rpm_and_keeps_original_error(self):
+        runner, state = self.interrupted(details={'source': 'guardian'})
+        self.assertEqual(state['status'], 'paused')
+        self.assertFalse(state['automatic_mode_verified'])
+        self.assertFalse(state['control_active'])
+        self.assertEqual(state['last_control_error']['code'], 'RESTORE_UNCONFIRMED')
+        self.assertEqual(state['last_control_error']['details'], {'source': 'guardian'})
+        self.assertEqual(runner.tick(sample(), 2)['status'], 'paused')
+        new = sample()
+        new['fans'][0]['actual_rpm'] = 2790
+        active = runner.tick(new, 3)
+        self.assertTrue(active['control_active'])
+        self.assertEqual(active['desired_rpm'], 2790)
+        self.assertEqual(active['last_control_error'], state['last_control_error'])
+        self.assertIsNone(active['error'])
+        self.assertFalse(active['control_confirmed'])
+
+    def test_curve_recovery_requires_distinct_fresh_clean_reads_even_after_reapply(self):
+        runner, _ = self.interrupted('SMC_IO_ERROR', mode='auto')
+        for i, data, fresh in [(2, sample(), True), (2, sample(), True),
+                               (3, sample(), False), (4, sample(), True),
+                               (5, sample(status='invalid'), True), (6, sample(), True),
+                               (10, sample(), True)]:
+            self.assertFalse(runner.tick(data, i, fresh)['control_active'])
+        rules.save(runner.path, configuration())
+        self.assertFalse(runner.tick(sample(), 11)['control_active'])
+        self.assertTrue(runner.tick(sample(), 12)['control_active'])
+
+    def test_curve_recovery_respects_other_owners_and_stop(self):
+        for code, reason, details in [
+            ('CONTROL_LOST', None, {}), ('CONTROL_CONFLICT', None, {}),
+            ('CONTROL_BUSY', None, {}), ('CONTROL_NOT_CONFIRMED', None, {}),
+            ('RESTORE_FAILED', None, {'initial_error': {'code':'CONTROL_LOST'}}),
+            ('RESTORE_FAILED', None, {'stop_reason': 'external_auto'}),
+            ('RESTORE_UNCONFIRMED', 'external_auto', {}),
+            ('RESTORE_UNCONFIRMED', 'signal', {})]:
+            with self.subTest(code=code, reason=reason, details=details):
+                runner, state = self.interrupted(code, reason, details=details)
+                self.assertEqual(state['last_control_error']['code'], code)
+                for i in range(2, 6):
+                    self.assertFalse(runner.tick(sample(), i)['control_active'])
+        runner, _ = self.interrupted()
+        runner.tick(sample(), 2)
+        runner.tick(sample(mode='unknown'), 2.5)
+        self.assertEqual(runner.tick(sample(mode='manual'), 3)['pause_code'], 'CONTROL_CONFLICT')
+        for i in range(4, 8):
+            self.assertFalse(runner.tick(sample(), i)['control_active'])
+
+    def test_curve_recovery_waits_out_unreadable_or_manual_fan(self):
+        runner, _ = self.interrupted()
+        for now, mode in enumerate(['manual', 'unknown', 'auto', 'auto'], 2):
+            data = sample(mode=mode)
+            if now == 4:
+                data['fans'][0]['errors'] = [{'code': 'SMC_IO_ERROR'}]
+            self.assertFalse(runner.tick(data, now)['control_active'])
+        self.assertTrue(runner.tick(sample(), 6)['control_active'])
+
+    def test_curve_recovery_cannot_override_disable_or_loop_before_tracking(self):
+        runner, _ = self.interrupted()
+        conf = configuration()
+        conf['enabled'] = False
+        rules.save(runner.path, conf)
+        for i in range(2, 5):
+            self.assertFalse(runner.tick(sample(), i)['control_active'])
+        self.assertTrue(runner.automatic_verified)
+        runner, _ = self.interrupted('RESTORE_FAILED', 'lease_expired')
+        runner.tick(sample(), 2)
+        self.assertTrue(runner.tick(sample(), 3)['control_active'])
+        runner.control.error = {'code':'RESTORE_UNCONFIRMED', 'message':'connection lost'}
+        runner.control.exit_code = 7
+        for i in range(4, 9):
+            self.assertFalse(runner.tick(sample(), i)['control_active'])
+
     def test_current_target_confirmation_ignores_old_target_receipts(self):
         # Exercise receipt consumption without starting a control thread.
         import threading

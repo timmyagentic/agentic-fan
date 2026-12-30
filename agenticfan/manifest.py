@@ -170,7 +170,7 @@ MANIFEST['semantics']['temperature_curves'] = (
     'without toggling automatic mode between targets. The app-owned session has no wall-clock deadline; RPM updates do not extend the five-second heartbeat lease. '
     'Manual fans set sessions remain bounded to 1..3600 seconds and are not extended by retargeting. '
     'Confirmation is tied to the exact update sequence; moving targets cannot reset the 15-second tracking failure timer. '
-    'Known sample_timeout, lease_expired or observation_gap interruptions enter recovering only after verified auto and require two consecutive fresh readings. Unknown stops and unverified restore remain paused. last_interruption and pause_code expose the reason. '
+    'Known sample_timeout, lease_expired or observation_gap interruptions enter recovering only after verified auto and require two consecutive fresh readings. After a missing restore receipt or transient SMC I/O failure, a previously active curve waits for two fresh automatic-mode readings before reacquiring. Ownership conflicts and unknown stops stay paused. last_control_error retains the original error after recovery. '
     'Missing/stale temperature, invalid config or stop releases owned control. External auto pauses until explicit reapply. '
     'Curve mode retains threshold rules and Hook settings but does not evaluate rules or submit threshold Hook events. '
     'No configured mode defaults to legacy rules; enabled=false disables either mode. No curve is enabled implicitly.'

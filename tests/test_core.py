@@ -223,7 +223,16 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(AgenticFanError) as caught:
                 self.run_control(wait=lambda delay: 'lease_expired' if self.hw.mode(0)=='manual' else False)
         self.assertEqual(caught.exception.code,'RESTORE_FAILED')
+        self.assertEqual(caught.exception.details['stop_reason'], 'lease_expired')
         self.assertFalse(any(e.get('data',{}).get('automatic_mode_verified') for e in self.events))
+
+    def test_restore_error_keeps_structured_original_cause(self):
+        failure = AgenticFanError('CONTROL_LOST', 'changed target', fan=0)
+        with patch.object(self.hw, 'apply', side_effect=failure), \
+                patch.object(self.hw, 'restore', side_effect=AgenticFanError('RESTORE_FAILED', 'failed', 7)):
+            with self.assertRaises(AgenticFanError) as caught:
+                self.run_control()
+        self.assertEqual(caught.exception.details['initial_error'], failure.as_dict())
 
     def test_partial_apply_failure_rolls_back(self):
         original = self.smc.write
