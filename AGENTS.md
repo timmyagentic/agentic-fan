@@ -15,7 +15,7 @@
 ## 版本与更新记录
 
 - **默认只升 PATCH：`0.4.1 → 0.4.2 → 0.4.3`。** 修复、界面调整和常规功能都不自动升 MINOR；不得因“新增了功能”就改成 `0.5.0`，也不得自动升 MAJOR。
-- 以 GitHub 最新正式 Release 为基准，普通源码版本只能等于已发布版本或下一 PATCH。多个 PR 可以共同使用同一个未发布版本；不按 PR 数量、提交次数或工作量连续加号。
+- 以 GitHub 最新正式 Release 为基准，普通源码版本只能等于已发布版本或下一 PATCH。多个 PR 可以共同使用同一个未发布版本；不按 PR 数量、提交次数或工作量连续加号。 当已经创建候选 tag 但正式验收失败且明确授权保留该 tag 时，可以通过仓库检查器记录精确 tag/commit 和基线祖先关系，仅跳过该一个未发布 PATCH；禁止按任意历史 tag 自动跳版本。
 - 只有用户明确要求时才升 MINOR/MAJOR。PR 必须记录具体授权和目标版本，维护者确认后添加 `version:minor-approved` 或 `version:major-approved` 标签；标签不代替用户授权。两个标签不得同时使用。
 - `pyproject.toml`、`agenticfan/__init__.py`、当前版本说明与打包结果必须一致；CLI `--version`、app Info.plist 与 DMG 文件名由源码版本派生。JSON `SCHEMA_VERSION` 独立维护，不随产品补丁号机械升级。
 - 已发布 tag/Release 不重写。误填的未发布版本可以在 PR 中纠正并说明，历史测量记录保留原构建标识。

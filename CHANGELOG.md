@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-## 0.4.10 — 2026-12-30
+## 0.4.11 — 2026-12-31
+
+- Wait for the exact final target feedback in packaged curve smoke tests before requesting automatic-mode restoration. Keep the unpublished 0.4.10 candidate tag; publish the next patch instead.
 
 - Keep the original control failure in rules status. Resume an interrupted curve only after two fresh automatic-mode readings and the guardian ownership checks. Respect external stops and conflicts.
 

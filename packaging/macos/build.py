@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -81,9 +82,40 @@ def curve_smoke(executable: Path, directory: Path, env):
         isolated = dict(env, AGENTICFAN_DEMO_DIR=str(root / 'runtime'), AGENTICFAN_RULES_PATH=str(config))
         run(executable, '--demo', 'rules', 'apply', '--stdin', input=json.dumps(document),
             env=isolated, cwd=directory, capture_output=True, text=True, timeout=15)
-        result = run(executable, '--demo', 'rules', 'run', '--count', '6', env=isolated,
-                     cwd=directory, capture_output=True, text=True, timeout=20)
-        messages = [json.loads(line) for line in result.stdout.splitlines()]
+        # Keep the same session alive until the final target is acknowledged.
+        # Fixed sample counts race with asynchronous feedback in a frozen runtime.
+        state_file = config.with_name(config.name + '.state.json')
+        command = [str(executable), '--demo', 'rules', 'run', '--parent-watch']
+        with tempfile.TemporaryFile(mode='w+') as events, tempfile.TemporaryFile(mode='w+') as errors, \
+                subprocess.Popen(command, cwd=directory, env=isolated, stdin=subprocess.PIPE,
+                                 stdout=events, stderr=errors, text=True) as process:
+            try:
+                deadline = time.monotonic() + 15
+                confirmed = False
+                live = {}
+                while process.poll() is None and time.monotonic() < deadline:
+                    try:
+                        live = json.loads(state_file.read_text())
+                    except FileNotFoundError:
+                        time.sleep(.05)
+                        continue
+                    feedback = live.get('control_feedback') or {}
+                    if (live.get('running') and live.get('simulated') and live.get('desired_rpm') == 1200
+                            and live.get('control_confirmed') and feedback.get('target_rpm') == 1200
+                            and feedback.get('pending_update') is False):
+                        confirmed = True
+                        break
+                    time.sleep(.05)
+                # EOF requests graceful automatic-mode restoration, even on timeout.
+                process.communicate(timeout=5)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+            errors.seek(0)
+            assert process.returncode == 0, errors.read()
+            events.seek(0)
+            messages = [json.loads(line) for line in events]
         assert messages and all(m['ok'] and m['simulated'] for m in messages)
         frames = [m['data'] for m in messages if m.get('event') == 'sample']
         samples = [f['rules'] for f in frames]
@@ -99,9 +131,15 @@ def curve_smoke(executable: Path, directory: Path, env):
             assert 0 < dt and abs(targets[i] - targets[i-1]) <= rate * min(2, dt + .05) + 1, (targets, times)
         assert any(s['control_feedback']['status'] == 'tracking' and s['control_feedback']['pending_update']
                    and not s['control_confirmed'] for s in samples if s.get('control_feedback'))
-        assert samples[-1]['control_confirmed'] and messages[-1]['data']['automatic_mode_verified']
-        stopped = json.loads(config.with_name(config.name + '.state.json').read_text())
-        assert not stopped['control_confirmed'] and stopped['control_feedback']['status'] == 'stopped'
+        assert messages[-1]['event'] == 'rules_finished' and messages[-1]['data']['automatic_mode_verified'], messages[-1]
+        stopped = json.loads(state_file.read_text())
+        assert not stopped['running'] and stopped['automatic_mode_verified'] and not stopped['control_active'], stopped
+        assert not stopped['control_confirmed'] and stopped['control_feedback']['status'] == 'stopped', stopped
+        assert json.loads((root / 'runtime/state.json').read_text())['F0Md'] == '00'
+        assert confirmed, f'Final target not confirmed within 15s: {live}'
+        last = samples[-1]
+        assert last['control_confirmed'] and last['control_feedback']['target_rpm'] == 1200, last
+        assert not last['control_feedback']['pending_update'], last
     print('AGENTICFAN_CURVE_SMOKE_OK')
 
 
