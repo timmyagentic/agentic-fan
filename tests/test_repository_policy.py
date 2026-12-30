@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
 import tempfile
+import subprocess
+from unittest.mock import patch
 import unittest
 
 
@@ -25,6 +27,35 @@ class RepositoryPolicyTests(unittest.TestCase):
         policy.validate_version("0.4.3", "0.4.3", "v0.4.2")
         with self.assertRaises(ValueError):
             policy.validate_version("0.4.2", "0.4.2", "v0.4.3")
+
+    def test_explicit_retired_patch_allows_only_next_patch(self):
+        policy.validate_version("0.4.11", "0.4.11", "v0.4.9", retired_patch=(0, 4, 10))
+        for version in ("0.4.10", "0.4.12", "0.5.0"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                policy.validate_version(version, version, "v0.4.9", retired_patch=(0, 4, 10))
+        with self.assertRaises(ValueError):
+            policy.validate_version("0.4.11", "0.4.11", "v0.4.9")
+        policy.validate_version("0.4.12", "0.4.12", "v0.4.11")
+
+    def test_retired_patch_requires_exact_tag_and_base_ancestry(self):
+        sha = policy.RETIRED_UNPUBLISHED_PATCHES[(0, 4, 10)]
+        result = subprocess.CompletedProcess([], 0, sha + "\n", "")
+        with patch.object(policy.subprocess, "run", side_effect=[result, subprocess.CompletedProcess([], 0)]) as run:
+            self.assertEqual(policy.verified_retired_patch(policy.ROOT, "v0.4.9", "base"), (0, 4, 10))
+            self.assertIn("refs/tags/v0.4.10^{commit}", run.call_args_list[0].args[0])
+            self.assertEqual(run.call_args_list[1].args[0], ["git", "merge-base", "--is-ancestor", sha, "base"])
+        with patch.object(policy.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "wrong\n", "")):
+            with self.assertRaises(ValueError):
+                policy.verified_retired_patch(policy.ROOT, "v0.4.9", "base")
+        with patch.object(policy.subprocess, "run", side_effect=[result, subprocess.CalledProcessError(1, "git")]):
+            with self.assertRaises(subprocess.CalledProcessError):
+                policy.verified_retired_patch(policy.ROOT, "v0.4.9", "base")
+        with patch.object(policy.subprocess, "run", side_effect=subprocess.CalledProcessError(128, "git")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                policy.verified_retired_patch(policy.ROOT, "v0.4.9", "base")
+        with patch.object(policy.subprocess, "run") as run:
+            self.assertIsNone(policy.verified_retired_patch(policy.ROOT, "v0.4.11", "base"))
+            run.assert_not_called()
 
     def test_explicit_upgrade_levels_allow_only_their_next_target(self):
         policy.validate_version("0.5.0", "0.5.0", "v0.4.1", "minor")
