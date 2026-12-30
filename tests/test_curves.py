@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -267,12 +268,36 @@ class CurveTransportTests(unittest.TestCase):
             conf['curve']['ramp_rpm_per_second'] = 100
             config.write_text(json.dumps(conf))
             environment = dict(os.environ, AGENTICFAN_DEMO_DIR=str(root / 'runtime'))
-            result = subprocess.run([sys.executable, '-m', 'agenticfan', '--demo', 'rules', 'run',
-                                     '--config', str(config), '--count', '9'], capture_output=True,
-                                    text=True, env=environment, timeout=15)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            messages = [json.loads(line) for line in result.stdout.splitlines()]
+            command = [sys.executable, '-m', 'agenticfan', '--demo', 'rules', 'run',
+                       '--config', str(config), '--parent-watch']
+            # Feedback describes the previous target. Keep the same session alive
+            # until the final request is confirmed, without blocking on a full pipe.
+            with tempfile.TemporaryFile(mode='w+') as events, subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=events, stderr=subprocess.PIPE,
+                    text=True, env=environment) as process:
+                try:
+                    deadline = time.monotonic() + 15
+                    confirmed = False
+                    while process.poll() is None and time.monotonic() < deadline:
+                        live = rules.status(config)
+                        if live.get('desired_rpm') == 1200 and live.get('control_confirmed'):
+                            confirmed = True
+                            break
+                        time.sleep(.05)
+                    # EOF requests a graceful stop and automatic-mode restoration.
+                    _, stderr = process.communicate(timeout=5)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+                self.assertEqual(process.returncode, 0, stderr)
+                events.seek(0)
+                messages = [json.loads(line) for line in events]
             self.assertTrue(all(m['simulated'] and m['ok'] for m in messages))
+            self.assertEqual(messages[-1]['event'], 'rules_finished')
+            self.assertTrue(messages[-1]['data']['automatic_mode_verified'])
+            state = json.loads((root / 'runtime/state.json').read_text())
+            self.assertEqual(state['F0Md'], '00')
             samples = [m['data'] for m in messages if m.get('event') == 'sample']
             goals = [s['rules']['desired_rpm'] for s in samples]
             self.assertEqual(goals[0], 1800)
@@ -281,10 +306,11 @@ class CurveTransportTests(unittest.TestCase):
             max_step = 2 * conf['curve']['ramp_rpm_per_second']
             self.assertTrue(all(0 <= a - b <= max_step for a, b in zip(goals, goals[1:])), goals)
             self.assertTrue(all(s['rules']['status'] == 'active' for s in samples))
-            self.assertTrue(samples[-1]['rules']['control_confirmed'])
-            self.assertTrue(messages[-1]['data']['automatic_mode_verified'])
-            state = json.loads((root / 'runtime/state.json').read_text())
-            self.assertEqual(state['F0Md'], '00')
+            last = samples[-1]['rules']
+            self.assertTrue(confirmed, f"Final target not confirmed within 15s: {last['control_feedback']}")
+            self.assertTrue(last['control_confirmed'])
+            self.assertEqual(last['control_feedback']['target_rpm'], 1200)
+            self.assertFalse(last['control_feedback']['pending_update'])
 
 
 if __name__ == '__main__':
